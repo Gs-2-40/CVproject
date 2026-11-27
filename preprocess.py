@@ -3,8 +3,11 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import torch
 from ultralytics import YOLO
 
+DEVICE = 0 if torch.cuda.is_available() else "cpu"
+print("YOLO:", f"GPU {torch.cuda.get_device_name(0)}" if DEVICE == 0 else "CPU")
 SHOW = False      # True — смотреть скелеты (только на машине с экраном)
 MAX_GAP = 5
 LABELS = {"no_fall": 0, "fall": 1}
@@ -70,12 +73,12 @@ def select_person(boxes, confidences, prev_box, min_iou=0.1):
 
 
 def pose_extractor(frame, prev_box):
-    results = model.predict(frame, verbose=False, conf=0.15)
+    results = model.predict(frame, verbose=False, conf=0.15, device=DEVICE)
     try:
         if SHOW:
             show(results)
     except Exception as e:  # noqa: BLE001
-        raise ValueError("ГЛУАЕЕЕЦ!!! ПОМЕНЯЙ SHOW, тебе не нужен вывод видеофрагментов!")
+        raise ValueError("ГЛУПЕЕЕЦ!!! ПОМЕНЯЙ SHOW, тебе не нужен вывод видеофрагментов!")
     result = results[0]
     if len(result.boxes) == 0:
         return None, prev_box
