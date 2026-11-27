@@ -201,7 +201,7 @@ if __name__ == "__main__":
 
     print("Всего окон:", len(dataset))
     print("Окон по видео:", dataset.window_counts)
-    print("Размеры окон:", dataset.window_sizes)
+    print("Окон [no_fall, fall] по видео:", dataset.class_counts)
     print("Смещения:", dataset.offsets)
 
     X, y = dataset[0]
