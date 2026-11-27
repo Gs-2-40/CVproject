@@ -17,11 +17,10 @@ def normalize_keypoints(X, min_conf=0.3):
         & (confidence > min_conf)
     )
 
-    # Предпочитаем последний кадр.
-    # Если он ненадёжен — ищем предыдущий.
     candidates = np.where(valid.sum(axis=1) >= 5)[0]
 
     if len(candidates) == 0:
+        X[:, :, :2] = 0.0
         return np.nan_to_num(X, nan=0.0)
 
     reference = candidates[-1]
@@ -36,70 +35,95 @@ def normalize_keypoints(X, min_conf=0.3):
 
     return np.nan_to_num(X, nan=0.0)
 
-def choose_val_videos(counts, val_ratio=0.2):
-    counts = np.asarray(counts, dtype=np.int64)
+def choose_val_videos(class_counts, val_ratio=0.2):
+    # class_counts: (n_videos, 2) — число окон no_fall / fall в каждом видео
+    counts = np.asarray(class_counts, dtype=np.float64)
+    totals = counts.sum(axis=0)
+    target = totals * val_ratio
+    scale = np.maximum(totals, 1.0)
 
-    available = np.flatnonzero(counts > 0)
+    available = [int(i) for i in np.flatnonzero(counts.sum(axis=1) > 0)]
     if len(available) < 2:
         raise ValueError("Нужно минимум два видео с окнами")
 
-    target = counts.sum() * val_ratio
+    videos_with_class = (counts > 0).sum(axis=0)
+
+    def error(selected):
+        taken = counts[list(selected)].sum(axis=0) if selected else np.zeros(2)
+        # относительная ошибка по каждому классу отдельно
+        err = float((np.abs(taken - target) / scale).sum())
+        # класс, который есть хотя бы в 2 видео, обязан попасть и в val, и в train
+        can_split = videos_with_class >= 2
+        err += float((can_split & (taken == 0)).sum())
+        err += float((can_split & (taken == totals)).sum())
+        return err
 
     if len(available) <= 18:
-        best = min(
+        return min(
             (
-                combination
+                set(combination)
                 for k in range(1, len(available))
                 for combination in combinations(available, k)
             ),
-            key=lambda c: abs(counts[list(c)].sum() - target)
+            key=error
         )
-        return set(best)
 
-    # Быстрый приближённый алгоритм
-    order = sorted(available, key=lambda i: counts[i])
+    # Жадно добавляем видео, пока ошибка падает, потом улучшаем заменами
     selected = set()
-    current = 0
-
-    for i in order:
-        if len(selected) >= len(available) - 1:
+    while len(selected) < len(available) - 1:
+        candidates = [i for i in available if i not in selected]
+        best = min(candidates, key=lambda i: error(selected | {i}))
+        if selected and error(selected | {best}) >= error(selected):
             break
+        selected.add(best)
 
-        candidate = current + counts[i]
-        if abs(candidate - target) < abs(current - target):
-            selected.add(int(i))
-            current = candidate
-
-    if not selected:
-        selected.add(int(order[0]))
-
-    # Улучшение заменой одного видео
     improved = True
     while improved:
         improved = False
-        best_error = abs(current - target)
-        best_swap = None
-
-        for old in selected:
+        current = error(selected)
+        for old in list(selected):
             for new in available:
-                new = int(new)
                 if new in selected:
                     continue
-
-                candidate = current - counts[old] + counts[new]
-                error = abs(candidate - target)
-
-                if error < best_error:
-                    best_error = error
-                    best_swap = (old, new, candidate)
-
-        if best_swap is not None:
-            old, new, current = best_swap
-            selected.remove(old)
-            selected.add(new)
-            improved = True
+                swapped = (selected - {old}) | {new}
+                if error(swapped) < current:
+                    selected, current, improved = swapped, error(swapped), True
+                    break
+            if improved:
+                break
 
     return selected
+
+def split_dataset(dataset, val_ratio=0.2):
+    if not 0 < val_ratio < 1:
+        raise ValueError("val_ratio должен быть между 0 и 1")
+
+    val_videos = choose_val_videos(dataset.class_counts, val_ratio)
+
+    train_indices = []
+    val_indices = []
+
+    for video_idx in range(len(dataset.class_counts)):
+        start = int(dataset.offsets[video_idx])
+        end = int(dataset.offsets[video_idx + 1])
+
+        if video_idx in val_videos:
+            val_indices.extend(range(start, end))
+        else:
+            train_indices.extend(range(start, end))
+
+    if not train_indices or not val_indices:
+        raise ValueError("Обучающая или валидационная выборка пуста")
+
+    for name, indices in (("train", train_indices), ("val", val_indices)):
+        labels = np.array([dataset.index[i][3] for i in indices])
+        print(f"{name}: no_fall={int((labels == 0).sum())} fall={int((labels == 1).sum())}")
+
+    return (
+        Subset(dataset, train_indices),
+        Subset(dataset, val_indices)
+    )
+
 def split_dataset(dataset, val_ratio=0.2):
     if not 0 < val_ratio < 1:
         raise ValueError("val_ratio должен быть между 0 и 1")
@@ -158,8 +182,6 @@ def resample_keypoints(keypoints, target_frames=30):
                 right=np.nan
             )
 
-        # Confidence не является координатой.
-        # Не интерполируем его как положение сустава.
         nearest = np.rint(
             np.linspace(0, n_frames - 1, target_frames)
         ).astype(int)
