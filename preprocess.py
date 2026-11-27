@@ -1,9 +1,9 @@
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from sys import exit
+
 import cv2
-from ultralytics import YOLO
 import numpy as np
+from ultralytics import YOLO
 
 model = YOLO("models/yolo11n-pose.pt")
 
@@ -56,7 +56,7 @@ def pose_extractor(frame):
             conf=0.15
             )
 
-    # show(results)
+    show(results)
 
     result = results[0]
 

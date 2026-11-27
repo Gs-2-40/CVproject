@@ -2,6 +2,7 @@
 import torch
 import torch.nn as nn
 
+
 class CausalConv1d(nn.Module):
     def __init__(self, in_channels, out_channels, dilation):
         super().__init__()

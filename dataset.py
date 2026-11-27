@@ -1,9 +1,11 @@
-from torch.utils.data import Dataset
+from itertools import combinations
 from pathlib import Path
+
 import numpy as np
 import torch
-from itertools import combinations
-from torch.utils.data import Subset
+from torch.utils.data import Dataset, Subset
+
+
 def normalize_keypoints(X, min_conf=0.3):
     X = X.copy()
 
@@ -33,6 +35,7 @@ def normalize_keypoints(X, min_conf=0.3):
     X[:, :, :2] = (coords - center) / scale
 
     return np.nan_to_num(X, nan=0.0)
+
 def choose_val_videos(counts, val_ratio=0.2):
     counts = np.asarray(counts, dtype=np.int64)
 
