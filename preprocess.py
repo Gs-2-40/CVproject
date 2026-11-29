@@ -9,45 +9,8 @@ from ultralytics import YOLO
 DEVICE = 0 if torch.cuda.is_available() else "cpu"
 print("YOLO:", f"GPU {torch.cuda.get_device_name(0)}" if DEVICE == 0 else "CPU")
 SHOW = False      # True — смотреть скелеты (только на машине с экраном)
-MAX_GAP = 5
 LABELS = {"no_fall": 0, "fall": 1}
 model = YOLO("models/yolo11n-pose.pt")
-
-def interpolate_keypoints(keypoints, max_gap=None, min_conf=0.3):
-    keypoints = keypoints.copy()
-
-    for joint in range(17):
-        valid = (
-            np.isfinite(keypoints[:, joint, 0]) &
-            np.isfinite(keypoints[:, joint, 1]) &
-            (keypoints[:, joint, 2] > 0.3)
-        )
-
-        indices = np.where(valid)[0]
-
-        if len(indices) < 2:
-            continue
-
-        for left, right in zip(indices[:-1], indices[1:]):
-            gap = right - left - 1
-            if gap == 0 or (max_gap is not None and gap > max_gap):
-                continue
-
-            for coordinate in (0, 1):
-                a = keypoints[left, joint, coordinate]
-                b = keypoints[right, joint, coordinate]
-
-                alpha = (
-                    np.arange(left + 1, right) - left
-                ) / (right - left)
-
-                keypoints[left + 1:right, joint, coordinate] = (
-                    a + alpha * (b - a)
-                )
-
-            keypoints[left + 1:right, joint, 2] = 0.0
-
-    return keypoints
 
 def show(results):
     cv2.imshow("YOLO Pose", results[0].plot())
@@ -73,11 +36,13 @@ def select_person(boxes, confidences, prev_box, min_iou=0.1):
 
 
 def pose_extractor(frame, prev_box):
+    global SHOW
     results = model.predict(frame, verbose=False, conf=0.15, device=DEVICE)
     try:
         if SHOW:
             show(results)
     except Exception as e:  # noqa: BLE001
+        SHOW = False
         raise ValueError("ГЛУПЕЕЕЦ!!! ПОМЕНЯЙ SHOW, тебе не нужен вывод видеофрагментов!")
     result = results[0]
     if len(result.boxes) == 0:
@@ -160,7 +125,6 @@ def process_video(video, force=False):
 
     expected = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     if abs(expected - len(labels)) > 2:
-        # FRAME_COUNT — оценка, поэтому тут только быстрый отсев до YOLO
         print(f"{video.name}: в видео ~{expected} кадров, в разметке {len(labels)} — пропуск")
         cap.release()
         return
@@ -185,7 +149,7 @@ def process_video(video, force=False):
     keypoints = np.asarray(keypoints, dtype=np.float32)
     np.savez_compressed(
         output,
-        keypoints=interpolate_keypoints(keypoints, max_gap=MAX_GAP),
+        keypoints=keypoints,
         labels=labels,
         fps=fps,
     )

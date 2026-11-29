@@ -3,36 +3,8 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch.utils.data import Dataset, Subset
+from pose_utils import MARGIN, make_window, normalize_keypoints
 
-
-def normalize_keypoints(X, min_conf=0.3):
-    X = X.copy()
-
-    coords = X[:, :, :2]
-    confidence = X[:, :, 2]
-
-    valid = (
-        np.isfinite(coords).all(axis=2)
-        & (confidence > min_conf)
-    )
-
-    candidates = np.where(valid.sum(axis=1) >= 5)[0]
-
-    if len(candidates) == 0:
-        X[:, :, :2] = 0.0
-        return np.nan_to_num(X, nan=0.0)
-
-    reference = candidates[-1]
-    points = coords[reference, valid[reference]]
-
-    center = points.mean(axis=0)
-
-    extent = points.max(axis=0) - points.min(axis=0)
-    scale = max(float(extent.max()), 1.0)
-
-    X[:, :, :2] = (coords - center) / scale
-
-    return np.nan_to_num(X, nan=0.0)
 
 def choose_val_videos(class_counts, val_ratio=0.2, n_trials=20000, seed=0):
     counts = np.asarray(class_counts, dtype=np.float64)
@@ -95,42 +67,6 @@ def split_dataset(dataset, val_ratio=0.2):
         Subset(dataset, val_indices)
     )
 
-def resample_keypoints(keypoints, target_frames=30):
-    n_frames, n_joints, n_features = keypoints.shape
-
-    old_time = np.linspace(0, 1, n_frames)
-    new_time = np.linspace(0, 1, target_frames)
-
-    result = np.empty(
-        (target_frames, n_joints, n_features),
-        dtype=np.float32
-    )
-
-    for joint in range(n_joints):
-        for coordinate in range(2):
-            values = keypoints[:, joint, coordinate]
-            valid = np.isfinite(values)
-
-            if valid.sum() < 2:
-                result[:, joint, coordinate] = np.nan
-                continue
-
-            result[:, joint, coordinate] = np.interp(
-                new_time,
-                old_time[valid],
-                values[valid],
-                left=np.nan,
-                right=np.nan
-            )
-
-        nearest = np.rint(
-            np.linspace(0, n_frames - 1, target_frames)
-        ).astype(int)
-
-        result[:, joint, 2] = keypoints[nearest, joint, 2]
-
-    return result
-
 class MyDataset(Dataset):
     def __init__(self, stride=5, window_frames=30, window_seconds=3,
                  ambiguous_seconds=0.5, in_memory=True):
@@ -141,6 +77,7 @@ class MyDataset(Dataset):
         self.keypoints = []
         self.index = []
         self.class_counts = []
+        self.fps = []
 
         for video_idx, path in enumerate(self.files):
             with np.load(path) as data:
@@ -148,6 +85,7 @@ class MyDataset(Dataset):
                 fps = float(data["fps"])
                 if in_memory:
                     self.keypoints.append(data["keypoints"].astype(np.float32))
+            self.fps.append(fps)
 
             window_size = round(fps * window_seconds)
             margin = max(1, round(fps * ambiguous_seconds))
@@ -177,18 +115,19 @@ class MyDataset(Dataset):
 
     def __getitem__(self, idx):
         video_idx, start, end, y = self.index[idx]
+        lo = max(0, start - MARGIN)   # запас кадров до окна для интерполяции
 
         if self.in_memory:
-            X = self.keypoints[video_idx][start:end]
+            keypoints = self.keypoints[video_idx][lo:end]
         else:
             with np.load(self.files[video_idx]) as data:
-                X = data["keypoints"][start:end]
+                keypoints = data["keypoints"][lo:end]
 
-        X = resample_keypoints(X, target_frames=self.window_frames)
-        X = normalize_keypoints(X)
+        times = np.arange(lo, end) / self.fps[video_idx]
+        X = make_window(keypoints.astype(np.float32), times)
 
         return (
-            torch.from_numpy(X.astype(np.float32)),
+            torch.from_numpy(X),
             torch.tensor(y, dtype=torch.long)
         )
 
