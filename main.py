@@ -10,11 +10,15 @@ from model import SimpleTCN
 from pose_utils import MAX_GAP, MIN_CONF, WINDOW_SECONDS, window_from_interpolated
 
 SOURCE = 0 #or path
-SHOW = True
+SHOW = False
 YOLO_PATH = "models/yolo11n-pose.pt"
 TCN_PATH = "models/fall_tcn.pt"
 TRACKER = "trackers/deepocsort_byte.yaml"
 DET_CONF = 0.15
+
+CAMERA_SIZE = (640, 480)       # разрешение, которое просим у веб-камеры; None — как отдаёт камера. Для видеофайла не действует
+YOLO_IMGSZ = 640               # до какого размера YOLO сжимает кадр: 640 / 480 / 320. Главный регулятор скорости
+STATS_SECONDS = 1.0            # как часто печатать FPS и т. д. в консоль при SHOW = False
 
 LOST_FRAMES = 30
 FALL_THRESHOLD = 0.5
@@ -106,7 +110,7 @@ class FallManager:
 
 def track_people(yolo, frame):
     result = yolo.track(frame, persist=True, verbose=False, conf=DET_CONF,
-                        tracker=TRACKER, device=YOLO_DEVICE)[0]
+                        tracker=TRACKER, device=YOLO_DEVICE, imgsz=YOLO_IMGSZ)[0]
     if not result.boxes.is_track:
         return {}
 
@@ -137,10 +141,14 @@ def main():
     tcn.eval()
 
     cap = cv2.VideoCapture(SOURCE)
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 320)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 240)
-    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     from_file = isinstance(SOURCE, str)
+    if not from_file:
+        if CAMERA_SIZE is not None:
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_SIZE[0])
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_SIZE[1])
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        # камера может не поддерживать запрошенное разрешение — печатаем фактическое
+        print("Камера:", int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), "x", int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
     fps = cap.get(cv2.CAP_PROP_FPS)
 
     buffers = {}
@@ -150,6 +158,7 @@ def main():
 
     previous_time = time.perf_counter()
     display_fps = 0.0          # отдельно от fps: тот нужен для времени кадров из файла
+    last_stats = time.perf_counter()
 
     if SHOW:
         cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
@@ -188,13 +197,19 @@ def main():
                     print(f"[{time.strftime('%H:%M:%S')}] ПАДЕНИЕ: человек {track_id}, "
                           f"p={p_fall:.2f}, t={t:.1f} с")
 
-        if SHOW:
-            now = time.perf_counter()
-            dt = now - previous_time
-            previous_time = now
-            if dt > 0:
-                display_fps = 0.9 * display_fps + 0.1 / dt if display_fps else 1 / dt
+        now = time.perf_counter()
+        dt = now - previous_time
+        previous_time = now
+        if dt > 0:
+            display_fps = 0.9 * display_fps + 0.1 / dt if display_fps else 1 / dt
 
+        if not SHOW and now - last_stats >= STATS_SECONDS:
+            last_stats = now
+            p_text = ", ".join(f"{i}: {probs[i]:.2f}" for i in sorted(probs)) or "—"
+            print(f"[{time.strftime('%H:%M:%S')}] FPS {display_fps:5.1f} | t={t:6.1f} с | "
+                  f"в кадре: {len(people)} | отслеживается: {len(buffers)} | p(падение) {p_text}")
+
+        if SHOW:
             for track_id, (box, keypoints) in people.items():
                 alarm = t - manager.last_alarm.get(track_id, -np.inf) < 5
                 color = (0, 0, 255) if alarm else (0, 255, 0)
