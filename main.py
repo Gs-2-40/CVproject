@@ -27,6 +27,17 @@ TORCH_DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 MISSING = np.full((17, 3), np.nan, dtype=np.float32)
 MISSING[:, 2] = 0
 
+WINDOW_NAME = "Fall detection"
+WINDOW_SIZE = (960, 540)       # начальный размер окна; дальше тянется мышью
+
+# пары суставов COCO, соединённые линиями (номера — как в README)
+SKELETON = [
+    (15, 13), (13, 11), (16, 14), (14, 12), (11, 12),   # ноги и таз
+    (5, 11), (6, 12), (5, 6),                           # корпус
+    (5, 7), (7, 9), (6, 8), (8, 10),                    # руки
+    (1, 2), (0, 1), (0, 2), (1, 3), (2, 4), (3, 5), (4, 6),  # голова
+]
+
 
 class PersonBuffer:
     def __init__(self):
@@ -105,6 +116,20 @@ def track_people(yolo, frame):
     return {i: (b, k) for i, b, k in zip(ids, boxes, keypoints)}
 
 
+def draw_person(frame, box, keypoints, label, color):
+    x1, y1, x2, y2 = box.astype(int)
+    cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+    cv2.putText(frame, label, (x1, y1 - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+
+    good = keypoints[:, 2] > MIN_CONF          # рисуем только надёжные суставы
+    points = keypoints[:, :2].astype(int)
+    for a, b in SKELETON:
+        if good[a] and good[b]:
+            cv2.line(frame, tuple(points[a]), tuple(points[b]), (255, 200, 0), 2)
+    for j in np.flatnonzero(good):
+        cv2.circle(frame, tuple(points[j]), 3, (0, 255, 255), -1)
+
+
 def main():
     yolo = YOLO(YOLO_PATH)
     tcn = SimpleTCN().to(TORCH_DEVICE)
@@ -124,6 +149,11 @@ def main():
     frame_idx = 0
 
     previous_time = time.perf_counter()
+    display_fps = 0.0          # отдельно от fps: тот нужен для времени кадров из файла
+
+    if SHOW:
+        cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
+        cv2.resizeWindow(WINDOW_NAME, *WINDOW_SIZE)
 
     while True:
         ok, frame = cap.read()
@@ -159,31 +189,21 @@ def main():
                           f"p={p_fall:.2f}, t={t:.1f} с")
 
         if SHOW:
-            for track_id, (box, _) in people.items():
+            now = time.perf_counter()
+            dt = now - previous_time
+            previous_time = now
+            if dt > 0:
+                display_fps = 0.9 * display_fps + 0.1 / dt if display_fps else 1 / dt
+
+            for track_id, (box, keypoints) in people.items():
                 alarm = t - manager.last_alarm.get(track_id, -np.inf) < 5
                 color = (0, 0, 255) if alarm else (0, 255, 0)
-                x1, y1, x2, y2 = box.astype(int)
-                cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
                 label = f"{track_id}: {probs[track_id]:.2f}" if track_id in probs else f"{track_id}"
-                cv2.putText(frame, label, (x1, y1 - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
-            cv2.imshow("Fall detection", frame)
-            current_time = time.perf_counter()
-            dt = current_time - previous_time
-            previous_time = current_time
+                draw_person(frame, box, keypoints, label, color)
 
-            if dt > 0:
-                current_fps = 1.0 / dt
-                fps = 0.8 * fps + 0.2 * current_fps
-
-            cv2.putText(
-                frame,
-                f"FPS: {fps:.1f}",
-                (20, 35),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                1,
-                (0, 255, 0),
-                2
-            )
+            cv2.putText(frame, f"FPS: {display_fps:.1f}", (10, 25),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+            cv2.imshow(WINDOW_NAME, frame)   # показываем ПОСЛЕ того, как всё нарисовано
 
             if cv2.waitKey(1) & 0xFF == ord("q"):
                 break
