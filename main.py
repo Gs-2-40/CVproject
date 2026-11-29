@@ -7,7 +7,7 @@ import torch
 from ultralytics import YOLO
 
 from model import SimpleTCN
-from pose_utils import MARGIN, WINDOW_SECONDS, make_window
+from pose_utils import MAX_GAP, MIN_CONF, WINDOW_SECONDS, window_from_interpolated
 
 SOURCE = 0#or path
 SHOW = True
@@ -16,7 +16,7 @@ TCN_PATH = "models/fall_tcn.pt"
 TRACKER = "bytetrack.yaml"
 DET_CONF = 0.15
 
-LOST_SECONDS = 4.0
+LOST_FRAMES = 30
 FALL_THRESHOLD = 0.5
 ALARM_SECONDS = 0.5
 COOLDOWN_SECONDS = 5.0
@@ -32,25 +32,45 @@ class PersonBuffer:
     def __init__(self):
         self.times = deque()
         self.keypoints = deque()
-        self.last_seen = None
+        self.missed = 0
+        self.n_frames = 0
+        self.anchor = [None] * 17
 
     def add(self, t, keypoints, seen):
+        keypoints = keypoints.copy()
+        frame = self.n_frames
+        self.n_frames += 1
+
+        valid = (np.isfinite(keypoints[:, :2]).all(axis=1)
+                 & (keypoints[:, 2] > MIN_CONF))
+        for joint in np.flatnonzero(valid):
+            if self.anchor[joint] is not None:
+                left, ax, ay = self.anchor[joint]
+                gap = frame - left - 1
+                if 0 < gap <= MAX_GAP:
+                    bx, by = keypoints[joint, :2]
+                    for k in range(1, gap + 1):      # k-й кадр после опорного
+                        alpha = k / (gap + 1)
+                        row = self.keypoints[len(self.keypoints) - gap - 1 + k]
+                        row[joint, 0] = ax + alpha * (bx - ax)
+                        row[joint, 1] = ay + alpha * (by - ay)
+                        row[joint, 2] = 0.0
+            self.anchor[joint] = (frame, *keypoints[joint, :2])
+
         self.times.append(t)
         self.keypoints.append(keypoints)
-        if seen:
-            self.last_seen = t
+        self.missed = 0 if seen else self.missed + 1
 
-        while (len(self.times) > MARGIN
-               and self.times[MARGIN] <= t - WINDOW_SECONDS + 1e-3):
+        # до окна оставляем один кадр (нужен только для проверки ready)
+        while len(self.times) > 1 and self.times[1] <= t - WINDOW_SECONDS + 1e-3:
             self.times.popleft()
             self.keypoints.popleft()
 
     def ready(self):
-        # самый старый кадр уже вне окна -> окно покрыто целиком
         return self.times[0] <= self.times[-1] - WINDOW_SECONDS + 1e-3
 
     def window(self):
-        return make_window(np.asarray(self.keypoints), np.asarray(self.times))
+        return window_from_interpolated(np.asarray(self.keypoints), np.asarray(self.times))
 
 
 class FallManager:
@@ -115,7 +135,7 @@ def main():
         for track_id, buffer in list(buffers.items()):
             if track_id in people:
                 continue
-            if t - buffer.last_seen > LOST_SECONDS:
+            if buffer.missed >= LOST_FRAMES:
                 del buffers[track_id]
                 probs.pop(track_id, None)
             else:

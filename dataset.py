@@ -3,8 +3,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch.utils.data import Dataset, Subset
-from pose_utils import MARGIN, make_window, normalize_keypoints
-
+from pose_utils import MARGIN, WINDOW_SECONDS, make_window
 
 def choose_val_videos(class_counts, val_ratio=0.2, n_trials=20000, seed=0):
     counts = np.asarray(class_counts, dtype=np.float64)
@@ -68,9 +67,7 @@ def split_dataset(dataset, val_ratio=0.2):
     )
 
 class MyDataset(Dataset):
-    def __init__(self, stride=5, window_frames=30, window_seconds=3,
-                 ambiguous_seconds=0.5, in_memory=True):
-        self.window_frames = window_frames
+    def __init__(self, stride=5, ambiguous_seconds=0.5, in_memory=True):
         self.in_memory = in_memory
         self.files = sorted(Path("data/processed").glob("*.npz"))
 
@@ -87,7 +84,7 @@ class MyDataset(Dataset):
                     self.keypoints.append(data["keypoints"].astype(np.float32))
             self.fps.append(fps)
 
-            window_size = round(fps * window_seconds)
+            window_size = round(fps * WINDOW_SECONDS)
             margin = max(1, round(fps * ambiguous_seconds))
 
             counts = [0, 0]
@@ -134,8 +131,6 @@ class MyDataset(Dataset):
 if __name__ == "__main__":
     dataset = MyDataset(
         stride=5,
-        window_frames=30,
-        window_seconds=3
     )
 
     print("Всего окон:", len(dataset))

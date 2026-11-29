@@ -15,8 +15,6 @@ def main():
     # 1. Загружаем датасет
     dataset = MyDataset(
         stride=5,
-        window_frames=30,
-        window_seconds=3
     )
 
     # 2. Разделяем по исходным видео

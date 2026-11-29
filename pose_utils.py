@@ -85,10 +85,10 @@ def normalize_keypoints(X, min_conf=MIN_CONF):
     X[:, :, :2] = (coords - center) / scale
     return np.nan_to_num(X, nan=0.0)
 
-
-def make_window(keypoints, times, window_seconds=WINDOW_SECONDS):
-    keypoints = interpolate_keypoints(keypoints)
-
+def window_from_interpolated(keypoints, times, window_seconds=WINDOW_SECONDS):
     inside = times > times[-1] - window_seconds + 1e-3
     X = resample_keypoints(keypoints[inside], times[inside])
     return normalize_keypoints(X)
+
+def make_window(keypoints, times, window_seconds=WINDOW_SECONDS):
+    return window_from_interpolated(interpolate_keypoints(keypoints), times, window_seconds)
