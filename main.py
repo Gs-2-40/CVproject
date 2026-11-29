@@ -9,11 +9,11 @@ from ultralytics import YOLO
 from model import SimpleTCN
 from pose_utils import MAX_GAP, MIN_CONF, WINDOW_SECONDS, window_from_interpolated
 
-SOURCE = 0#or path
+SOURCE = 0 #or path
 SHOW = True
 YOLO_PATH = "models/yolo11n-pose.pt"
 TCN_PATH = "models/fall_tcn.pt"
-TRACKER = "bytetrack.yaml"
+TRACKER = "trackers/deepocsort_byte.yaml"
 DET_CONF = 0.15
 
 LOST_FRAMES = 30
@@ -112,6 +112,9 @@ def main():
     tcn.eval()
 
     cap = cv2.VideoCapture(SOURCE)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 320)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 240)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     from_file = isinstance(SOURCE, str)
     fps = cap.get(cv2.CAP_PROP_FPS)
 
@@ -119,6 +122,8 @@ def main():
     manager = FallManager()
     probs = {}
     frame_idx = 0
+
+    previous_time = time.perf_counter()
 
     while True:
         ok, frame = cap.read()
@@ -162,6 +167,24 @@ def main():
                 label = f"{track_id}: {probs[track_id]:.2f}" if track_id in probs else f"{track_id}"
                 cv2.putText(frame, label, (x1, y1 - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
             cv2.imshow("Fall detection", frame)
+            current_time = time.perf_counter()
+            dt = current_time - previous_time
+            previous_time = current_time
+
+            if dt > 0:
+                current_fps = 1.0 / dt
+                fps = 0.8 * fps + 0.2 * current_fps
+
+            cv2.putText(
+                frame,
+                f"FPS: {fps:.1f}",
+                (20, 35),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                1,
+                (0, 255, 0),
+                2
+            )
+
             if cv2.waitKey(1) & 0xFF == ord("q"):
                 break
 
