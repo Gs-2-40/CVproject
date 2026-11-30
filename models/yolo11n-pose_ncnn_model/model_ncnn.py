@@ -4,12 +4,12 @@ import torch
 
 def test_inference():
     torch.manual_seed(0)
-    in0 = torch.rand(1, 3, 320, 320, dtype=torch.float)
+    in0 = torch.rand(1, 3, 480, 640, dtype=torch.float)
     out = []
 
     with ncnn.Net() as net:
-        net.load_param("yolo11n-pose_ncnn_model/model.ncnn.param")
-        net.load_model("yolo11n-pose_ncnn_model/model.ncnn.bin")
+        net.load_param("models/yolo11n-pose_ncnn_model/model.ncnn.param")
+        net.load_model("models/yolo11n-pose_ncnn_model/model.ncnn.bin")
 
         with net.create_extractor() as ex:
             ex.input("in0", ncnn.Mat(in0.squeeze(0).numpy()).clone())

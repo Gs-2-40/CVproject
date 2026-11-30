@@ -1,6 +1,6 @@
 description: Ultralytics YOLO11n-pose model trained on /ultralytics/ultralytics/cfg/datasets/coco-pose.yaml
 author: Ultralytics
-date: "2026-11-08T21:49:28.936076+03:00"
+date: "2026-11-30T12:17:46.532466+03:00"
 version: "8.4.208"
 license: AGPL-3.0 License (https://ultralytics.com/license)
 docs: https://docs.ultralytics.com
@@ -9,8 +9,8 @@ task: pose
 head: Pose
 batch: 1
 imgsz:
-- 320
-- 320
+- 480
+- 640
 names:
   0: person
 args:

@@ -54,8 +54,18 @@ def pose_extractor(frame, prev_box):
 
     return result.keypoints.data.cpu().numpy()[idx], boxes[idx]
 
+def frame_ranges(frames):
+    """[3, 4, 5, 9] -> "3–5, 9" """
+    ranges, start = [], None
+    for i, f in enumerate(frames):
+        if start is None:
+           start = f
+        if i + 1 == len(frames) or frames[i + 1] != f + 1:
+            ranges.append(f"{start}–{f}" if f > start else f"{start}")
+            start = None
+    return ", ".join(ranges)
+
 def load_labels(xml):
-    """CVAT for images 1.1 -> np.int8[n_frames]; None если разметка непригодна."""
     if not xml.is_file():
         print(f"Нет разметки {xml.name}")
         return None
@@ -68,12 +78,28 @@ def load_labels(xml):
               f"номера кадров не совпадут с видео — пропуск")
         return None
 
-    labels = {}
-    for image in root.findall("image"):
-        frame_id = int(image.get("id"))
-        tags = [tag.get("label") for tag in image.findall("tag")]
+    images = root.findall("image")
+    if not images:
+        print(f"{xml.name}: нет ни одного <image> "
+              f"(экспорт должен быть в формате 'CVAT for images 1.1') — пропуск")
+        return None
 
-        if len(tags) != 1:
+    size = root.findtext(".//meta//size")
+    n_frames = int(size) if size else max(int(image.get("id")) for image in images) + 1
+
+    labels = np.zeros(n_frames, dtype=np.int8)        # по умолчанию no_fall
+    tagged = np.zeros(n_frames, dtype=bool)
+
+    for image in images:
+        frame_id = int(image.get("id"))
+        if not 0 <= frame_id < n_frames:
+            print(f"{xml.name}: кадр {frame_id} вне диапазона 0–{n_frames - 1} — пропуск")
+            return None
+
+        tags = [tag.get("label") for tag in image.findall("tag")]
+        if not tags:
+            continue
+        if len(tags) > 1:
             print(f"{xml.name}: кадр {frame_id} имеет {len(tags)} тегов "
                   f"{tags} (нужен ровно 1) — пропуск")
             return None
@@ -81,20 +107,20 @@ def load_labels(xml):
             print(f"{xml.name}: неизвестная метка '{tags[0]}' на кадре {frame_id} — пропуск")
             return None
         labels[frame_id] = LABELS[tags[0]]
+        tagged[frame_id] = True
+    untagged = np.flatnonzero(~tagged)
+    if len(untagged):
+        print(f"[!] {xml.name}: {len(untagged)} кадров без тега считаются no_fall: "
+              f"{frame_ranges(untagged.tolist())}")
 
-    if not labels:
-        print(f"{xml.name}: нет ни одного <image> с тегом "
-              f"(экспорт должен быть в формате 'CVAT for images 1.1')")
-        return None
+        fall = np.flatnonzero(labels == 1)
+        if len(fall):
+            inside = untagged[(untagged > fall[0]) & (untagged < fall[-1])]
+            if len(inside):
+                print(f"[!] {xml.name}: из них внутри падения (между кадрами fall): "
+                      f"{frame_ranges(inside.tolist())} — проверьте разметку")
 
-    ids = sorted(labels)
-    if ids != list(range(len(ids))):
-        missing = sorted(set(range(ids[-1] + 1)) - set(ids))[:10]
-        print(f"{xml.name}: кадры не идут подряд с 0 "
-              f"(первый {ids[0]}, пропущены {missing}...) — пропуск")
-        return None
-
-    return np.array([labels[i] for i in ids], dtype=np.int8)
+    return labels
 
 def process_video(video, force=False):
     print(video.name)
