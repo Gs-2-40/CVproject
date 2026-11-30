@@ -135,6 +135,7 @@ def draw_person(frame, box, keypoints, label, color):
 
 
 def main():
+    global SHOW
     yolo = YOLO(YOLO_PATH)
     tcn = SimpleTCN().to(TORCH_DEVICE)
     tcn.load_state_dict(torch.load(TCN_PATH, map_location=TORCH_DEVICE))
@@ -147,7 +148,6 @@ def main():
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_SIZE[0])
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_SIZE[1])
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        # камера может не поддерживать запрошенное разрешение — печатаем фактическое
         print("Камера:", int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), "x", int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
     fps = cap.get(cv2.CAP_PROP_FPS)
 
@@ -161,9 +161,11 @@ def main():
     last_stats = time.perf_counter()
 
     if SHOW:
-        cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
-        cv2.resizeWindow(WINDOW_NAME, *WINDOW_SIZE)
-
+        try:
+            cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
+            cv2.resizeWindow(WINDOW_NAME, *WINDOW_SIZE)
+        except:  # noqa: E722
+            SHOW = False
     while True:
         ok, frame = cap.read()
         if not ok:
@@ -218,7 +220,7 @@ def main():
 
             cv2.putText(frame, f"FPS: {display_fps:.1f}", (10, 25),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
-            cv2.imshow(WINDOW_NAME, frame)   # показываем ПОСЛЕ того, как всё нарисовано
+            cv2.imshow(WINDOW_NAME, frame)
 
             if cv2.waitKey(1) & 0xFF == ord("q"):
                 break
