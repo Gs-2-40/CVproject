@@ -9,7 +9,7 @@ delta_t: 3
 inertia: 0.2
 use_byte: True
 gmc_method: none
-with_reid: True
+with_reid: False
 model: auto
 proximity_thresh: 0.5
 appearance_thresh: 0.9

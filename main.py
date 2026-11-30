@@ -10,15 +10,15 @@ from model import SimpleTCN
 from pose_utils import MAX_GAP, MIN_CONF, WINDOW_SECONDS, window_from_interpolated
 
 SOURCE = 0 #or path
-SHOW = False
-YOLO_PATH = "models/yolo11n-pose.pt"
+SHOW = True
+YOLO_PATH = "models/yolo11n-pose_openvino_model" #openvino оптимален именно для Intel!!!
 TCN_PATH = "models/fall_tcn.pt"
 TRACKER = "trackers/deepocsort_byte.yaml"
 DET_CONF = 0.15
 
 CAMERA_SIZE = (640, 480)       # разрешение, которое просим у веб-камеры; None — как отдаёт камера. Для видеофайла не действует
-YOLO_IMGSZ = 640               # до какого размера YOLO сжимает кадр: 640 / 480 / 320. Главный регулятор скорости
-STATS_SECONDS = 1.0               # как часто печатать FPS и т. д. в консоль при SHOW = False
+YOLO_IMGSZ = [480, 640]               # до какого размера YOLO сжимает кадр: 640 / 480 / 320. Главный регулятор скорости
+STATS_SECONDS = 1.0
 
 LOST_FRAMES = 30
 FALL_THRESHOLD = 0.5
