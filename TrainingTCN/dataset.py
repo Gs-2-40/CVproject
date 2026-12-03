@@ -3,7 +3,9 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch.utils.data import Dataset, Subset
-from pose_utils import MARGIN, WINDOW_SECONDS, make_window
+
+from pose_utils import MARGIN, WINDOW_SECONDS, make_window, normalize_keypoints
+
 
 def choose_val_videos(class_counts, val_ratio=0.2, n_trials=20000, seed=0):
     counts = np.asarray(class_counts, dtype=np.float64)
