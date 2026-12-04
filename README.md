@@ -3,8 +3,18 @@
 Репозиторий с окружением для обучения модели.
 
 ### Установка
+1. PyTorch — одна из команд:
 ```
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu   # без видеокарты
+# с видеокартой NVIDIA (в nvidia-smi «CUDA Version» 13.0 или выше)
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu132
+# без видеокарты
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+```
+   Если CUDA в `nvidia-smi` ниже 13.0 — обновить драйвер или взять команду на https://pytorch.org/get-started/locally/.
+   Проверка видеокарты: `python -c "import torch; print(torch.cuda.is_available())"` → `True`.
+
+2. Остальное:
+```
 pip install -r requirements.txt
 ```
 Все команды запускаются **из корня проекта** через `python -m`, например `python -m pipeline.main`.

@@ -1,5 +1,6 @@
-# Без видеокарты (быстрее и меньше): сначала
-#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+# Сначала PyTorch (подробнее — README, «Установка»):
+#   видеокарта NVIDIA: pip install torch torchvision --index-url https://download.pytorch.org/whl/cu132
+#   без видеокарты:    pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
 # затем
 #   pip install -r requirements.txt
 numpy>=2.0
