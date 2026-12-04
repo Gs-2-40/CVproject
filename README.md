@@ -126,7 +126,7 @@ docs/            презентации
 - `SOURCE` — `int` (номер веб-камеры, обычно 0) или `str` (путь к видео). Для видеофайла время кадра = номер кадра / fps, для камеры — реальное.
 - `SHOW` — `bool`: показывать окно с рамками.
 - `YOLO_PATH`, `TCN_PATH` — пути к весам YOLO Pose и TCN.
-- `TRACKER` — имя конфига трекера ultralytics (`"bytetrack.yaml"`).
+- `TRACKER` — путь к конфигу трекера (`"trackers/deepocsort_byte.yaml"`).
 - `DET_CONF` — минимальная уверенность детекции человека (как в preprocess.py).
 - `LOST_FRAMES` — кадров подряд без детекции, после которых буфер человека удаляется (= `track_buffer` ByteTrack).
 - `FALL_THRESHOLD` — порог вероятности падения (0…1).

@@ -72,6 +72,9 @@ Thumbs.db
 Desktop.ini
 
 
+# External datasets (ultralytics downloads them itself)
+datasets/
+
 # Models: weights and exported formats (download locally)
 models/*
 !models/fall_tcn.pt
