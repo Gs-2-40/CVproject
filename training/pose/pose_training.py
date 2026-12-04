@@ -17,6 +17,8 @@
 """
 from pathlib import Path
 
+import cv2
+import torch
 from ultralytics import YOLO
 
 # --- Пути ---
@@ -34,9 +36,12 @@ RUNS_DIR = "runs/pose"
 
 # --- Кадры ---
 FRAME_STEP = 5            # из видео брать каждый N-й кадр (соседние почти одинаковые)
+VIDEO_EXT = {".mp4", ".avi", ".mov", ".mkv"}
+IMAGE_EXT = {".jpg", ".jpeg", ".png", ".bmp"}
 
 # --- Псевдоразметка ---
-TEACHER_CONF = 0.5        # минимальная уверенность детекции человека у учителя
+DETECT_CONF = 0.25        # ниже — не человек
+TEACHER_CONF = 0.5        # от DETECT_CONF до TEACHER_CONF — сомнительный человек -> кадр выкидываем
 KPT_CONF = 0.5            # сустав ниже порога -> видимость 0 (не учим на нём)
 MIN_GOOD_KPTS = 8         # меньше надёжных суставов -> человек считается сомнительным
 
@@ -51,7 +56,7 @@ EPOCHS = 50
 BATCH = 16
 LR0 = 0.001               # меньше штатного: дообучаем, а не учим с нуля
 FREEZE = 10               # заморозить первые N слоёв backbone
-DEVICE = 0                # 0 — первая видеокарта, "cpu" — процессор
+DEVICE = 0 if torch.cuda.is_available() else "cpu"
 
 STAGES = ["extract_frames", "pseudo_label", "add_coco", "split", "write_yaml",
           "train", "evaluate", "export"]
@@ -68,7 +73,10 @@ class YoloTeacher:
 
     def predict(self, image):
         """-> (boxes (K, 4) xyxy, box_conf (K,), keypoints (K, 17, 3)) в пикселях."""
-        raise NotImplementedError
+        result = self.model.predict(image, conf=DETECT_CONF, device=DEVICE, verbose=False)[0]
+        return (result.boxes.xyxy.cpu().numpy(),
+                result.boxes.conf.cpu().numpy(),
+                result.keypoints.data.cpu().numpy())
 
 
 class VitPoseTeacher:
@@ -83,20 +91,70 @@ class VitPoseTeacher:
 
 
 def label_image(teacher, image):
-    """-> list[str] строк YOLO-pose или None, если кадр сомнительный (фильтры по порогам выше)."""
-    raise NotImplementedError
+    """-> list[str] строк YOLO-pose или None, если кадр сомнительный.
+
+    Кадр выкидывается целиком, если хоть один человек сомнительный: оставь мы кадр без него,
+    ученик выучит, что такой человек — фон. Кадр без людей тоже выкидываем: в датасетах
+    падений человек почти всегда есть, и пустой ответ скорее всего промах учителя."""
+    boxes, box_conf, keypoints = teacher.predict(image)
+    if len(boxes) == 0:
+        return None
+
+    height, width = image.shape[:2]
+    lines = []
+    for box, conf, kpts in zip(boxes, box_conf, keypoints):
+        if conf < TEACHER_CONF or (kpts[:, 2] > KPT_CONF).sum() < MIN_GOOD_KPTS:
+            return None
+        lines.append(to_yolo_line(box, kpts, width, height))
+    return lines
 
 
 def to_yolo_line(box, keypoints, width, height):
     """Рамка (4,) xyxy + точки (17, 3) в пикселях -> строка
-    "0 cx cy w h x1 y1 v1 ... x17 y17 v17", всё нормировано на 0..1."""
-    raise NotImplementedError
+    "0 cx cy w h x1 y1 v1 ... x17 y17 v17", всё нормировано на 0..1.
+    Ненадёжный сустав -> "0 0 0": ultralytics не считает по нему ошибку."""
+    x1, y1, x2, y2 = box
+    values = [(x1 + x2) / 2 / width, (y1 + y2) / 2 / height, (x2 - x1) / width, (y2 - y1) / height]
+    for x, y, conf in keypoints:
+        values += [x / width, y / height, 2] if conf > KPT_CONF else [0, 0, 0]
+    return "0 " + " ".join(f"{v:.6g}" for v in values)
 
 
 def extract_frames():
     """RAW_DIR/<датасет>/**: видео -> каждый FRAME_STEP-й кадр, картинки -> копия.
-    Результат: FRAMES_DIR/<датасет>/<видео>__<кадр>.jpg (по префиксу видео потом делим train/val)."""
-    raise NotImplementedError
+    Результат: FRAMES_DIR/<датасет>/<группа>__<кадр>.jpg, группа — видео или папка с картинками
+    (по ней потом делим train/val). Уже нарезанный датасет пропускается."""
+    for dataset in sorted(p for p in RAW_DIR.iterdir() if p.is_dir()):
+        out_dir = FRAMES_DIR / dataset.name
+        if out_dir.exists():
+            print(f"{dataset.name}: кадры уже есть — пропуск")
+            continue
+        out_dir.mkdir(parents=True)
+
+        n_frames = 0
+        for path in sorted(dataset.rglob("*")):
+            if path.suffix.lower() in VIDEO_EXT:
+                n_frames += save_video_frames(path, out_dir)
+            elif path.suffix.lower() in IMAGE_EXT:
+                cv2.imwrite(str(out_dir / f"{path.parent.name}__{path.stem}.jpg"), cv2.imread(str(path)))
+                n_frames += 1
+        print(f"{dataset.name}: {n_frames} кадров")
+
+
+def save_video_frames(video, out_dir):
+    """Каждый FRAME_STEP-й кадр видео -> out_dir/<видео>__<номер кадра>.jpg. -> сколько сохранено."""
+    cap = cv2.VideoCapture(str(video))
+    saved = index = 0
+    while True:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        if index % FRAME_STEP == 0:
+            cv2.imwrite(str(out_dir / f"{video.stem}__{index:05d}.jpg"), frame)
+            saved += 1
+        index += 1
+    cap.release()
+    return saved
 
 
 def pseudo_label(teacher):
