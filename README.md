@@ -2,12 +2,30 @@
 
 Репозиторий с окружением для обучения модели.
 
+### Установка
+```
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu   # без видеокарты
+pip install -r requirements.txt
+```
+Все команды запускаются **из корня проекта** через `python -m`, например `python -m pipeline.main`.
+
+### Структура
+```
+core/            общий код: pose_utils.py, model.py (SimpleTCN)
+pipeline/        main.py — детекция падений с камеры или видео
+trackers/        конфиги трекера (общие для pipeline и обучения)
+training/tcn/    preprocess.py, dataset.py, train.py — обучение TCN
+data/            raw/ — видео + разметка, processed/ — .npz
+models/          веса (в git только fall_tcn.pt, YOLO скачивается)
+docs/            презентации
+```
+
 ### Для Адама:
-Твоя основная зона работы - model.py и train.py
+Твоя основная зона работы - `core/model.py` и `training/tcn/train.py`
 
-В model.py меняй вообще все, что хочешь, там сейчас написана просто заглушка для понимани как использовать написанный мной MyDataset для обучения и валидации модели.
+В `core/model.py` меняй вообще все, что хочешь, там сейчас написана просто заглушка для понимани как использовать написанный мной MyDataset для обучения и валидации модели.
 
-В train.py строки до 40-й(до 4. Создаём модель) лучше не трогай, а все последующее отдается под твой полный контроль.
+В `training/tcn/train.py` строки до 40-й(до 4. Создаём модель) лучше не трогай, а все последующее отдается под твой полный контроль.
 
 
 ### Для разметчиков данных:
@@ -29,7 +47,7 @@
 - Если один исходный ролик порезан на несколько клипов, называть их с общим префиксом: `ролик07__1.mp4`, `ролик07__2.mp4`. *(В коде это пока не используется, но понадобится, чтобы части одного ролика не попадали одновременно в обучение и проверку.)*
 
 #### Проверка после добавления
-Из корня проекта запустить `python TrainingTCN/preprocess.py`, затем `python -m TrainingTCN.dataset` и прочитать вывод (обучение: `python -m TrainingTCN.train`):
+Из корня проекта запустить `python -m training.tcn.preprocess`, затем `python -m training.tcn.dataset` и прочитать вывод (обучение: `python -m training.tcn.train`):
 - `... — пропуск` — клип не обработан, причина написана в той же строке;
 - `[!] 012.npz: ... кадров no_fall, но ни одного окна no_fall` — слишком мало нормального поведения до падения (см. пункт 1);
 - `Окон [no_fall, fall] по видео: ...` — сколько примеров каждого класса дал каждый клип.
@@ -59,12 +77,12 @@
 - Человек не найден в кадре: `x = y = NaN`, `conf = 0`.
 - Точка заполнена интерполяцией: `x`, `y` вычислены, `conf = 0`.
 
-### Файл `data/processed/<имя>.npz` (создаёт preprocess.py)
+### Файл `data/processed/<имя>.npz` (создаёт training/tcn/preprocess.py)
 - `keypoints` — `float32`, `(N, 17, 3)`, N — число кадров видео. **Сырые** точки одного человека, без интерполяции.
 - `labels` — `int8`, `(N,)`: метка каждого кадра, `0` — no_fall, `1` — fall.
 - `fps` — `float`: кадров в секунду (по OpenCV).
 
-### preprocess.py
+### training/tcn/preprocess.py
 - `DEVICE` — `0` (первая видеокарта) или `"cpu"`: на чём работает YOLO.
 - `SHOW` — `bool`: показывать ли кадры со скелетами при обработке (нужен экран).
 - `LABELS` — `dict[str, int]`: имя тега в CVAT → номер класса (`{"no_fall": 0, "fall": 1}`).
@@ -76,7 +94,7 @@
 - `missing` — `(17, 3)`: строка «человек не найден» (NaN, conf 0).
 - `process_video(video, force=False)` — `video`: `Path` к .mp4, рядом должен лежать .xml с тем же именем. Пропускает видео, если .npz новее .xml; `force=True` — пересобрать.
 
-### pose_utils.py (общая обработка для обучения и main.py)
+### core/pose_utils.py (общая обработка для обучения и main.py)
 - `MAX_GAP = 5` — кадров: дыры длиннее не интерполируются.
 - `MIN_CONF = 0.3` — порог надёжности сустава.
 - `WINDOW_SECONDS = 3.0` — длина окна в секундах (единственное место, где она задаётся).
@@ -88,7 +106,7 @@
 - `window_from_interpolated(keypoints, times)` — уже интерполированные кадры → вход TCN `(30, 17, 3)`: берёт кадры за последние `WINDOW_SECONDS`, пересэмплирует, нормирует.
 - `make_window(keypoints, times)` — то же для сырых кадров (сначала `interpolate_keypoints`). Используется в `MyDataset`.
 
-### dataset.py
+### training/tcn/dataset.py
 - `MyDataset(stride=5, ambiguous_seconds=0.5, in_memory=True)`:
   - `stride` — кадров между началами соседних окон;
   - `ambiguous_seconds` — окна, где метка сменилась в последние столько секунд, пропускаются;
@@ -104,7 +122,7 @@
 - `choose_val_videos(class_counts, val_ratio=0.2, n_trials=20000, seed=0)` → `set[int]`: номера видео для валидации (видео целиком, доля каждого класса ≈ `val_ratio`).
 - `split_dataset(dataset, val_ratio=0.2)` → `(train, val)`: два `Subset`.
 
-### main.py
+### pipeline/main.py
 - `SOURCE` — `int` (номер веб-камеры, обычно 0) или `str` (путь к видео). Для видеофайла время кадра = номер кадра / fps, для камеры — реальное.
 - `SHOW` — `bool`: показывать окно с рамками.
 - `YOLO_PATH`, `TCN_PATH` — пути к весам YOLO Pose и TCN.

@@ -73,7 +73,8 @@ Desktop.ini
 
 
 # Models: weights and exported formats (download locally)
-models/
+models/*
+!models/fall_tcn.pt
 
 # Local assistant instructions
 CLAUDE.md

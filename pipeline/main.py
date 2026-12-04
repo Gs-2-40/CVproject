@@ -6,8 +6,8 @@ import numpy as np
 import torch
 from ultralytics import YOLO
 
-from model import SimpleTCN
-from pose_utils import MAX_GAP, MIN_CONF, WINDOW_SECONDS, window_from_interpolated
+from core.model import SimpleTCN
+from core.pose_utils import MAX_GAP, MIN_CONF, WINDOW_SECONDS, window_from_interpolated
 
 SOURCE = 0 #or path
 SHOW = True

@@ -3,8 +3,8 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
-from TrainingTCN.dataset import MyDataset, split_dataset
-from model import SimpleTCN
+from training.tcn.dataset import MyDataset, split_dataset
+from core.model import SimpleTCN
 
 
 def main():
