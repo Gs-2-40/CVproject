@@ -71,3 +71,9 @@ temp/
 Thumbs.db
 Desktop.ini
 
+
+# Models: weights and exported formats (download locally)
+models/
+
+# Local assistant instructions
+CLAUDE.md
