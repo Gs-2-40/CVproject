@@ -74,6 +74,8 @@ Desktop.ini
 
 # External datasets (ultralytics downloads them itself)
 datasets/
+data/pose/
+runs/
 
 # Models: weights and exported formats (download locally)
 models/*
