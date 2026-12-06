@@ -322,7 +322,7 @@ def train():
         lr0=LR0,
         freeze=FREEZE,
         device=TRAIN_DEVICE,
-        project=str(RUNS_DIR),
+        project=str(RUNS_DIR.resolve()),   # относительный путь ultralytics вкладывает в runs/<task>/
         name=RUN_NAME,
         exist_ok=True,
         seed=SEED,
