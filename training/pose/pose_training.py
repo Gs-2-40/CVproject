@@ -6,34 +6,51 @@
 Этапы (каждый можно запускать отдельно, результат кэшируется на диске):
     1. extract_frames  — data/pose/raw/<датасет>/ (видео и картинки) -> data/pose/frames/<датасет>/
     2. pseudo_label    — учитель (TEACHER) размечает кадры -> YOLO-pose .txt, сомнительные кадры отбрасываются
-    3. add_coco        — случайная часть COCO-pose с родной разметкой
-    4. split           — train/val по источнику-видео целиком (без утечки соседних кадров)
+    3. split           — train/val по видео целиком (без утечки соседних кадров), test — ручная разметка
+    4. add_coco        — случайная часть COCO-pose с родной разметкой: в train и отдельный val_coco
     5. write_yaml      — data.yaml для ultralytics
     6. train           — дообучение ученика
     7. evaluate        — сравнение «до/после» на val падений и на val COCO
     8. export          — OpenVINO для pipeline
 
-Запуск из корня проекта: python -m training.pose.pose_training
+Запуск из корня проекта:
+    python -m training.pose.pose_training                    # все этапы
+    python -m training.pose.pose_training train evaluate     # только указанные
 """
+import random
+import shutil
+import sys
+import urllib.request
+import zipfile
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
 import torch
 from ultralytics import YOLO
+from ultralytics.utils import YAML
 
 # --- Пути ---
 POSE_DIR = Path("data/pose")              # всё, что создаёт этот скрипт (в .gitignore)
 RAW_DIR = POSE_DIR / "raw"                # скачанные датасеты: raw/<датасет>/... (видео и/или картинки)
 FRAMES_DIR = POSE_DIR / "frames"          # кадры по датасетам
 LABELS_DIR = POSE_DIR / "labels"          # псевдометки: labels/<датасет>/<кадр>.txt
-DATASET_DIR = POSE_DIR / "dataset"        # images/{train,val}, labels/{train,val}
+LABELED_DIR = POSE_DIR / "labeled"        # готовая ручная разметка: labeled/<датасет>/{images,labels}
+COCO_DIR = POSE_DIR / "coco"              # архив разметки COCO-pose
+DATASET_DIR = POSE_DIR / "dataset"        # images/{train,val,test,val_coco}, labels/{...}
 DATA_YAML = DATASET_DIR / "data.yaml"
 
 TEACHER = "yolo"                          # "yolo" или "vitpose"
 TEACHER_PATH = "models/yolo26l-pose.pt"   # у vitpose — детектор людей
 VITPOSE_PATH = "usyd-community/vitpose-plus-huge"
-STUDENT_PATH = "models/yolo11n-pose.pt"
-RUNS_DIR = "runs/pose"
+STUDENT_PATH = "models/yolo11n-pose.pt"   # нет файла — ultralytics скачает
+RUNS_DIR = Path("runs/pose")
+RUN_NAME = "finetune"
+BEST_WEIGHTS = RUNS_DIR / RUN_NAME / "weights" / "best.pt"
+
+COCO_LABELS_URL = "https://github.com/ultralytics/assets/releases/download/v0.0.0/coco2017labels-pose.zip"
+COCO_IMAGES_URL = "http://images.cocodataset.org"       # + /train2017/<id>.jpg
 
 # --- Кадры ---
 FRAME_STEP = 5            # из видео брать каждый N-й кадр (соседние почти одинаковые)
@@ -48,6 +65,7 @@ MIN_GOOD_KPTS = 8         # меньше надёжных суставов -> ч
 
 # --- Смешивание и разбиение ---
 COCO_RATIO = 0.3          # доля кадров COCO в итоговом train
+N_COCO_VAL = 500          # кадров COCO val2017 для проверки «не разучился ли»
 VAL_RATIO = 0.15
 SEED = 0
 
@@ -55,11 +73,13 @@ SEED = 0
 IMGSZ = 640
 EPOCHS = 50
 BATCH = 16
-LR0 = 0.001               # меньше штатного: дообучаем, а не учим с нуля
+OPTIMIZER = "SGD"         # AdamW даже при lr0=3e-5 портил позы предобученной модели (проверка на 32 кадрах)
+LR0 = 0.002               # в 5 раз меньше штатного SGD: дообучаем, а не учим с нуля
 FREEZE = 10               # заморозить первые N слоёв backbone
 DEVICE = 0 if torch.cuda.is_available() else "cpu"
+TRAIN_DEVICE = list(range(torch.cuda.device_count())) or "cpu"   # все видеокарты (на Kaggle T4 x2)
 
-STAGES = ["extract_frames", "pseudo_label", "add_coco", "split", "write_yaml",
+STAGES = ["extract_frames", "pseudo_label", "split", "add_coco", "write_yaml",
           "train", "evaluate", "export"]
 
 # COCO-17: какие суставы меняются местами при горизонтальном отражении
@@ -188,25 +208,125 @@ def pseudo_label(teacher):
         print(f"{frames_dir.name}: размечено {n_labeled}, отброшено {n_dropped}", flush=True)
 
 
-def add_coco(n_images):
-    """Скачивает n_images случайных кадров COCO-pose (train2017) вместе с родной разметкой."""
-    raise NotImplementedError
-
-
 def split():
-    """Раскладывает кадры и метки в DATASET_DIR/{images,labels}/{train,val}.
-    Кадры одного видео попадают целиком в одну часть."""
-    raise NotImplementedError
+    """Собирает DATASET_DIR заново:
+    - train / val — псевдоразмеченные кадры; группа (видео или папка) целиком попадает в одну часть,
+      в val — случайные группы, пока не наберётся VAL_RATIO кадров датасета
+      (группа, с которой val превысит 1.5 * VAL_RATIO, пропускается);
+    - test — ручная разметка из LABELED_DIR (любой класс -> 0: человек)."""
+    shutil.rmtree(DATASET_DIR, ignore_errors=True)
+    rng = random.Random(SEED)
+
+    for labels_dir in sorted(p for p in LABELS_DIR.iterdir() if p.is_dir()):
+        dataset = labels_dir.name
+        labels = sorted(labels_dir.glob("*.txt"))
+        group_sizes = Counter(label.stem.split("__")[0] for label in labels)
+        groups = sorted(group_sizes)
+        rng.shuffle(groups)
+
+        target = VAL_RATIO * len(labels)
+        val_groups, n_val = set(), 0
+        for group in groups:
+            if n_val + group_sizes[group] <= 1.5 * target:   # слишком большую группу пропускаем
+                val_groups.add(group)
+                n_val += group_sizes[group]
+            if n_val >= target:
+                break
+
+        for label in labels:
+            part = "val" if label.stem.split("__")[0] in val_groups else "train"
+            image = FRAMES_DIR / dataset / f"{label.stem}.jpg"
+            copy_pair(image, label, part, f"{dataset}__{label.stem}")
+        print(f"{dataset}: train {len(labels) - n_val}, val {n_val} ({len(val_groups)} из {len(groups)} групп)")
+
+    for dataset_dir in sorted(p for p in LABELED_DIR.iterdir() if p.is_dir()):
+        n = 0
+        for label in sorted((dataset_dir / "labels").glob("*.txt")):
+            image = next((dataset_dir / "images").glob(f"{label.stem}.*"))
+            lines = ["0" + line[line.index(" "):] for line in label.read_text().splitlines() if line.strip()]
+            copy_pair(image, None, "test", f"{dataset_dir.name}__{label.stem}", lines)
+            n += 1
+        print(f"{dataset_dir.name}: test {n}")
+
+
+def copy_pair(image, label, part, name, lines=None):
+    """Картинка -> DATASET_DIR/images/<part>/<name><ext>, метка (файл или строки) -> labels/<part>/<name>.txt."""
+    for kind in ("images", "labels"):
+        (DATASET_DIR / kind / part).mkdir(parents=True, exist_ok=True)
+    shutil.copy(image, DATASET_DIR / "images" / part / f"{name}{image.suffix}")
+    label_out = DATASET_DIR / "labels" / part / f"{name}.txt"
+    if lines is None:
+        shutil.copy(label, label_out)
+    else:
+        label_out.write_text("\n".join(lines) + "\n")
+
+
+def add_coco():
+    """Добавляет COCO-pose с родной разметкой:
+    - в train — столько кадров train2017, чтобы COCO составил COCO_RATIO итогового train;
+    - в val_coco — N_COCO_VAL кадров val2017 (только для evaluate).
+    Запускать после split: размер train берётся из него."""
+    COCO_DIR.mkdir(parents=True, exist_ok=True)
+    archive = COCO_DIR / "coco2017labels-pose.zip"
+    if not archive.exists():
+        print("Скачиваю разметку COCO-pose...")
+        urllib.request.urlretrieve(COCO_LABELS_URL, archive)
+
+    n_train = sum(not p.name.startswith("coco__") for p in (DATASET_DIR / "images" / "train").iterdir())
+    n_coco = round(n_train * COCO_RATIO / (1 - COCO_RATIO))
+    rng = random.Random(SEED)
+
+    with zipfile.ZipFile(archive) as zf:
+        for coco_split, part, n in (("train2017", "train", n_coco), ("val2017", "val_coco", N_COCO_VAL)):
+            names = sorted(name for name in zf.namelist()
+                           if name.startswith(f"coco-pose/labels/{coco_split}/") and name.endswith(".txt"))
+            labels = {name: zf.read(name) for name in rng.sample(names, n)}   # zipfile не читать из потоков
+            for kind in ("images", "labels"):
+                (DATASET_DIR / kind / part).mkdir(parents=True, exist_ok=True)
+
+            def fetch(name):
+                image_id = Path(name).stem
+                (DATASET_DIR / "labels" / part / f"coco__{image_id}.txt").write_bytes(labels[name])
+                urllib.request.urlretrieve(f"{COCO_IMAGES_URL}/{coco_split}/{image_id}.jpg",
+                                           DATASET_DIR / "images" / part / f"coco__{image_id}.jpg")
+
+            print(f"COCO {coco_split}: качаю {n} кадров -> {part}", flush=True)
+            with ThreadPoolExecutor(16) as pool:
+                list(pool.map(fetch, labels))
 
 
 def write_yaml():
-    """DATA_YAML: пути, kpt_shape [17, 3], flip_idx, names {0: person}."""
-    raise NotImplementedError
+    """DATA_YAML для ultralytics. Путь относительный: работает при запуске из корня проекта
+    на любой машине (на Kaggle тоже)."""
+    data = {
+        "path": str(DATASET_DIR),
+        "train": "images/train",
+        "val": "images/val",
+        "test": "images/test",
+        "kpt_shape": [17, 3],
+        "flip_idx": FLIP_IDX,
+        "names": {0: "person"},
+    }
+    YAML.save(DATA_YAML, data)
 
 
 def train():
-    """Дообучение ученика. -> путь к лучшим весам."""
-    raise NotImplementedError
+    """Дообучение ученика. Лучшие веса -> BEST_WEIGHTS."""
+    model = YOLO(STUDENT_PATH)
+    model.train(
+        data=str(DATA_YAML),
+        imgsz=IMGSZ,
+        epochs=EPOCHS,
+        batch=BATCH,
+        optimizer=OPTIMIZER,  # при "auto" ultralytics игнорирует lr0
+        lr0=LR0,
+        freeze=FREEZE,
+        device=TRAIN_DEVICE,
+        project=str(RUNS_DIR),
+        name=RUN_NAME,
+        exist_ok=True,
+        seed=SEED,
+    )
 
 
 def evaluate(weights):
@@ -220,7 +340,26 @@ def export(weights):
 
 
 def main():
-    raise NotImplementedError
+    stages = sys.argv[1:] or STAGES
+    unknown = [stage for stage in stages if stage not in STAGES]
+    if unknown:
+        sys.exit(f"Неизвестные этапы: {unknown}. Есть: {STAGES}")
+
+    teachers = {"yolo": YoloTeacher, "vitpose": VitPoseTeacher}
+    actions = {
+        "extract_frames": extract_frames,
+        "pseudo_label": lambda: pseudo_label(teachers[TEACHER]()),
+        "split": split,
+        "add_coco": add_coco,
+        "write_yaml": write_yaml,
+        "train": train,
+        "evaluate": lambda: evaluate(BEST_WEIGHTS),
+        "export": lambda: export(BEST_WEIGHTS),
+    }
+    for stage in STAGES:                  # всегда в правильном порядке
+        if stage in stages:
+            print(f"=== {stage} ===", flush=True)
+            actions[stage]()
 
 
 if __name__ == "__main__":
