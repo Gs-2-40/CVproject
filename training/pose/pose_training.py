@@ -25,6 +25,7 @@ from ultralytics import YOLO
 POSE_DIR = Path("data/pose")              # всё, что создаёт этот скрипт (в .gitignore)
 RAW_DIR = POSE_DIR / "raw"                # скачанные датасеты: raw/<датасет>/... (видео и/или картинки)
 FRAMES_DIR = POSE_DIR / "frames"          # кадры по датасетам
+LABELS_DIR = POSE_DIR / "labels"          # псевдометки: labels/<датасет>/<кадр>.txt
 DATASET_DIR = POSE_DIR / "dataset"        # images/{train,val}, labels/{train,val}
 DATA_YAML = DATASET_DIR / "data.yaml"
 
@@ -41,7 +42,7 @@ IMAGE_EXT = {".jpg", ".jpeg", ".png", ".bmp"}
 
 # --- Псевдоразметка ---
 DETECT_CONF = 0.25        # ниже — не человек
-TEACHER_CONF = 0.5        # от DETECT_CONF до TEACHER_CONF — сомнительный человек -> кадр выкидываем
+TEACHER_CONF = 0.4        # от DETECT_CONF до TEACHER_CONF — сомнительный человек -> кадр выкидываем
 KPT_CONF = 0.5            # сустав ниже порога -> видимость 0 (не учим на нём)
 MIN_GOOD_KPTS = 8         # меньше надёжных суставов -> человек считается сомнительным
 
@@ -158,8 +159,33 @@ def save_video_frames(video, out_dir):
 
 
 def pseudo_label(teacher):
-    """Для каждого кадра в FRAMES_DIR пишет .txt рядом; сомнительные кадры — в список отброшенных."""
-    raise NotImplementedError
+    """FRAMES_DIR/<датасет>/<кадр>.jpg -> LABELS_DIR/<датасет>/<кадр>.txt.
+    Отброшенные кадры перечислены в LABELS_DIR/<датасет>/dropped.list.
+    Обработанные кадры пропускаются: прерванный запуск можно продолжить.
+    Поменяли пороги — удалите LABELS_DIR и запустите заново."""
+    for frames_dir in sorted(p for p in FRAMES_DIR.iterdir() if p.is_dir()):
+        out_dir = LABELS_DIR / frames_dir.name
+        out_dir.mkdir(parents=True, exist_ok=True)
+        dropped_file = out_dir / "dropped.list"
+        dropped = set(dropped_file.read_text().split()) if dropped_file.exists() else set()
+
+        frames = [f for f in sorted(frames_dir.glob("*.jpg"))
+                  if f.stem not in dropped and not (out_dir / f"{f.stem}.txt").exists()]
+        print(f"{frames_dir.name}: осталось разметить {len(frames)} кадров", flush=True)
+
+        with open(dropped_file, "a") as dropped_out:
+            for i, frame in enumerate(frames, 1):
+                lines = label_image(teacher, cv2.imread(str(frame)))
+                if lines is None:
+                    dropped_out.write(frame.stem + "\n")
+                else:
+                    (out_dir / f"{frame.stem}.txt").write_text("\n".join(lines) + "\n")
+                if i % 500 == 0:
+                    print(f"  {i}/{len(frames)}", flush=True)
+
+        n_dropped = len(dropped_file.read_text().split())
+        n_labeled = len(list(out_dir.glob("*.txt")))
+        print(f"{frames_dir.name}: размечено {n_labeled}, отброшено {n_dropped}", flush=True)
 
 
 def add_coco(n_images):
