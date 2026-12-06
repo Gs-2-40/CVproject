@@ -10,7 +10,7 @@ DEVICE = 0 if torch.cuda.is_available() else "cpu"
 print("YOLO:", f"GPU {torch.cuda.get_device_name(0)}" if DEVICE == 0 else "CPU")
 SHOW = True      # True — смотреть скелеты (только на машине с экраном)
 LABELS = {"no_fall": 0, "fall": 1}
-model = YOLO("models/yolo11n-pose_ncnn_model")
+model = YOLO("models/yolo11n-pose_openvino_model")
 
 def show(results):
     cv2.imshow("YOLO Pose", results[0].plot())
