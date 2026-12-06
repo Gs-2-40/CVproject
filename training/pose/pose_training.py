@@ -27,6 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
+import numpy as np
 import torch
 from ultralytics import YOLO
 from ultralytics.utils import YAML
@@ -64,7 +65,7 @@ KPT_CONF = 0.5            # сустав ниже порога -> видимос
 MIN_GOOD_KPTS = 8         # меньше надёжных суставов -> человек считается сомнительным
 
 # --- Смешивание и разбиение ---
-COCO_RATIO = 0.3          # доля кадров COCO в итоговом train
+COCO_RATIO = 0.5          # доля кадров COCO в итоговом train (при 0.3 модель забывала обычные позы: COCO -16%)
 N_COCO_VAL = 500          # кадров COCO val2017 для проверки «не разучился ли»
 VAL_RATIO = 0.15
 SEED = 0
@@ -74,10 +75,14 @@ IMGSZ = 640
 EPOCHS = 50
 BATCH = 16
 OPTIMIZER = "SGD"         # AdamW даже при lr0=3e-5 портил позы предобученной модели (проверка на 32 кадрах)
-LR0 = 0.002               # в 5 раз меньше штатного SGD: дообучаем, а не учим с нуля
+LR0 = 0.001               # в 10 раз меньше штатного SGD: дообучаем, а не учим с нуля
 FREEZE = 10               # заморозить первые N слоёв backbone
 DEVICE = 0 if torch.cuda.is_available() else "cpu"
 TRAIN_DEVICE = list(range(torch.cuda.device_count())) or "cpu"   # все видеокарты (на Kaggle T4 x2)
+
+# --- Проверка ---
+EVAL_VIDEOS = "data/raw/cam*.mp4"   # видео команды: в обучении не участвовали
+EVAL_STEP = 10                      # брать каждый N-й кадр видео
 
 STAGES = ["extract_frames", "pseudo_label", "split", "add_coco", "write_yaml",
           "train", "evaluate", "export"]
@@ -274,10 +279,10 @@ def add_coco():
 
     n_train = sum(not p.name.startswith("coco__") for p in (DATASET_DIR / "images" / "train").iterdir())
     n_coco = round(n_train * COCO_RATIO / (1 - COCO_RATIO))
-    rng = random.Random(SEED)
 
     with zipfile.ZipFile(archive) as zf:
         for coco_split, part, n in (("train2017", "train", n_coco), ("val2017", "val_coco", N_COCO_VAL)):
+            rng = random.Random(SEED)   # свой на каждую часть: val_coco не меняется от размера train
             names = sorted(name for name in zf.namelist()
                            if name.startswith(f"coco-pose/labels/{coco_split}/") and name.endswith(".txt"))
             labels = {name: zf.read(name) for name in rng.sample(names, n)}   # zipfile не читать из потоков
@@ -330,8 +335,78 @@ def train():
 
 
 def evaluate(weights):
-    """mAP-pose до и после на val падений и на val COCO (проверка, что не разучился)."""
-    raise NotImplementedError
+    """Сравнение «до» (STUDENT_PATH) и «после» (weights):
+    1. mAP на val (метки учителя), test (ручная разметка лежащих), val_coco (ручная, обычные позы);
+    2. на видео EVAL_VIDEOS — доля кадров, где найден человек, и отличие точек от учителя.
+    Таблица печатается и сохраняется рядом с папкой весов: evaluate.txt."""
+    models = {"до": YOLO(STUDENT_PATH), "после": YOLO(weights)}
+    lines = []
+    for part in ("val", "test", "val_coco"):
+        for name, model in models.items():
+            r = model.val(data=str(part_yaml(part)), imgsz=IMGSZ, batch=BATCH, device=DEVICE,
+                          plots=False, verbose=False)
+            lines.append(f"{part:9} {name:6} box mAP50 {r.box.map50:.3f} | "
+                         f"pose mAP50 {r.pose.map50:.3f} | pose mAP50-95 {r.pose.map:.3f}")
+    lines += video_metrics(models)
+
+    report = "\n".join(lines)
+    print(report)
+    (Path(weights).parent.parent / "evaluate.txt").write_text(report + "\n")
+
+
+def part_yaml(part):
+    """Копия DATA_YAML, где val — указанная часть датасета (ultralytics проверяет по val)."""
+    data = YAML.load(DATA_YAML)
+    data["val"] = f"images/{part}"
+    path = DATASET_DIR / f"{part}.yaml"
+    YAML.save(path, data)
+    return path
+
+
+def video_metrics(models):
+    """Каждый EVAL_STEP-й кадр EVAL_VIDEOS. Считаются только кадры, где учитель уверенно видит человека.
+    Для каждой модели: в скольких из них нашла человека и медианная ошибка точек относительно учителя
+    (в % диагонали рамки учителя; сравниваются суставы, надёжные у обоих)."""
+    teacher = YoloTeacher()
+    found = {name: 0 for name in models}
+    errors = {name: [] for name in models}
+    n_frames = 0
+
+    for video in sorted(Path().glob(EVAL_VIDEOS)):
+        cap = cv2.VideoCapture(str(video))
+        index = -1
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            index += 1
+            if index % EVAL_STEP:
+                continue
+
+            boxes, box_conf, keypoints = teacher.predict(frame)
+            if len(boxes) == 0 or box_conf.max() < TEACHER_CONF:
+                continue
+            ref_box, ref_kpts = boxes[box_conf.argmax()], keypoints[box_conf.argmax()]
+            ref_center = (ref_box[:2] + ref_box[2:]) / 2
+            diagonal = np.hypot(*(ref_box[2:] - ref_box[:2]))
+            n_frames += 1
+
+            for name, model in models.items():
+                result = model.predict(frame, conf=DETECT_CONF, device=DEVICE, verbose=False)[0]
+                if len(result.boxes) == 0:
+                    continue
+                found[name] += 1
+                student_boxes = result.boxes.xyxy.cpu().numpy()
+                centers = (student_boxes[:, :2] + student_boxes[:, 2:]) / 2
+                kpts = result.keypoints.data.cpu().numpy()[np.argmin(np.hypot(*(centers - ref_center).T))]
+                both = (ref_kpts[:, 2] > KPT_CONF) & (kpts[:, 2] > KPT_CONF)
+                if both.any():
+                    errors[name].append(np.hypot(*(kpts[both, :2] - ref_kpts[both, :2]).T).mean() / diagonal)
+        cap.release()
+
+    return [f"видео     {name:6} человек найден {found[name]}/{n_frames} | "
+            f"ошибка точек от учителя: медиана {np.median(errors[name]) * 100:.1f}% диагонали"
+            for name in models]
 
 
 def export(weights):
