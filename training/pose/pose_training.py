@@ -6,6 +6,7 @@
 Этапы (каждый можно запускать отдельно, результат кэшируется на диске):
     1. extract_frames  — data/pose/raw/<датасет>/ (видео и картинки) -> data/pose/frames/<датасет>/
     2. pseudo_label    — учитель (TEACHER) размечает кадры -> YOLO-pose .txt, сомнительные кадры отбрасываются
+       recover_dropped — отброшенные кадры с ручными рамками людей: точки ставит ViTPose внутри этих рамок
     3. split           — train/val по видео целиком (без утечки соседних кадров), test — ручная разметка
     4. add_coco        — случайная часть COCO-pose с родной разметкой: в train и отдельный val_coco
     5. write_yaml      — data.yaml для ultralytics
@@ -84,7 +85,7 @@ TRAIN_DEVICE = list(range(torch.cuda.device_count())) or "cpu"   # все вид
 EVAL_VIDEOS = "data/raw/cam*.mp4"   # видео команды: в обучении не участвовали
 EVAL_STEP = 10                      # брать каждый N-й кадр видео
 
-STAGES = ["extract_frames", "pseudo_label", "split", "add_coco", "write_yaml",
+STAGES = ["extract_frames", "pseudo_label", "recover_dropped", "split", "add_coco", "write_yaml",
           "train", "evaluate", "export"]
 
 # COCO-17: какие суставы меняются местами при горизонтальном отражении
@@ -106,23 +107,57 @@ class YoloTeacher:
 
 
 class VitPoseTeacher:
-    """Сильнее YOLO по позам: люди от yolo26l, позы по каждой рамке — ViTPose+."""
+    """Сильнее YOLO по позам: ViTPose+ ставит точки внутри рамок людей.
+    Рамки — переданные (например, ручная разметка) или, если их нет, от yolo26l."""
 
     def __init__(self):
-        raise NotImplementedError
+        from transformers import AutoProcessor, VitPoseForPoseEstimation   # нужен только этому учителю
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.processor = AutoProcessor.from_pretrained(VITPOSE_PATH)
+        self.model = VitPoseForPoseEstimation.from_pretrained(VITPOSE_PATH).to(self.device).eval()
+        self.detector = YoloTeacher()
 
-    def predict(self, image):
-        """То же, что YoloTeacher.predict."""
-        raise NotImplementedError
+    def predict(self, image, boxes=None):
+        """То же, что YoloTeacher.predict; boxes (K, 4) xyxy — готовые рамки (уверенность 1)."""
+        if boxes is None:
+            boxes, box_conf, _ = self.detector.predict(image)
+        else:
+            box_conf = np.ones(len(boxes))
+        if len(boxes) == 0:
+            return boxes, box_conf, np.zeros((0, 17, 3))
+
+        xywh = [[[x1, y1, x2 - x1, y2 - y1] for x1, y1, x2, y2 in boxes]]
+        inputs = self.processor(cv2.cvtColor(image, cv2.COLOR_BGR2RGB), boxes=xywh, return_tensors="pt")
+        with torch.no_grad():
+            outputs = self.model(pixel_values=inputs["pixel_values"].to(self.device),
+                                 dataset_index=torch.zeros(len(boxes), dtype=torch.long, device=self.device))  # 0 — COCO
+        people = self.processor.post_process_pose_estimation(outputs, boxes=xywh)[0]
+        keypoints = np.array([np.column_stack([p["keypoints"].cpu().numpy(), p["scores"].cpu().numpy()])
+                              for p in people])
+        return np.asarray(boxes, dtype=float), box_conf, keypoints
 
 
-def label_image(teacher, image):
+def efpds_boxes(stem):
+    """Ручные рамки людей E-FPDS для кадра <папка>__<имя> -> (K, 4) xyxy в пикселях.
+    Формат файла E-FPDS: строка на человека «падение лево право верх низ»."""
+    group, name = stem.split("__")
+    label = next(RAW_DIR.glob(f"efpds/*/{group}/{name}.txt"))
+    rows = [line.split() for line in label.read_text().splitlines() if line.strip()]
+    return np.array([[float(left), float(top), float(right), float(bottom)]
+                     for _, left, right, top, bottom in rows]).reshape(-1, 4)
+
+
+GT_BOXES = {"efpds": efpds_boxes}   # датасеты с ручными рамками людей
+
+
+def label_image(teacher, image, boxes=None):
     """-> list[str] строк YOLO-pose или None, если кадр сомнительный.
 
     Кадр выкидывается целиком, если хоть один человек сомнительный: оставь мы кадр без него,
     ученик выучит, что такой человек — фон. Кадр без людей тоже выкидываем: в датасетах
-    падений человек почти всегда есть, и пустой ответ скорее всего промах учителя."""
-    boxes, box_conf, keypoints = teacher.predict(image)
+    падений человек почти всегда есть, и пустой ответ скорее всего промах учителя.
+    boxes — готовые рамки людей (только для VitPoseTeacher)."""
+    boxes, box_conf, keypoints = teacher.predict(image) if boxes is None else teacher.predict(image, boxes)
     if len(boxes) == 0:
         return None
 
@@ -211,6 +246,39 @@ def pseudo_label(teacher):
         n_dropped = len(dropped_file.read_text().split())
         n_labeled = len(list(out_dir.glob("*.txt")))
         print(f"{frames_dir.name}: размечено {n_labeled}, отброшено {n_dropped}", flush=True)
+
+
+def recover_dropped():
+    """Вариант Б. Кадры из dropped.list датасетов GT_BOXES размечаются заново: рамки людей —
+    ручные, точки — ViTPose внутри них. Восстановленные кадры получают обычный .txt в LABELS_DIR
+    и перечисляются в recovered.list; в dropped.list остаются только неисправимые.
+    Вернуть данные без варианта Б: удалить .txt из recovered.list и вернуть их в dropped.list."""
+    teacher = VitPoseTeacher()
+    for dataset, gt_boxes in GT_BOXES.items():
+        labels_dir = LABELS_DIR / dataset
+        dropped_file = labels_dir / "dropped.list"
+        dropped = dropped_file.read_text().split()
+        print(f"{dataset}: отброшенных кадров {len(dropped)}", flush=True)
+
+        still_dropped = []
+        with open(labels_dir / "recovered.list", "a") as recovered:
+            for i, stem in enumerate(dropped, 1):
+                label = labels_dir / f"{stem}.txt"
+                if not label.exists():   # уже восстановлен прошлым запуском
+                    image = cv2.imread(str(FRAMES_DIR / dataset / f"{stem}.jpg"))
+                    lines = label_image(teacher, image, gt_boxes(stem))
+                    if lines is None:
+                        still_dropped.append(stem)
+                        continue
+                    label.write_text("\n".join(lines) + "\n")
+                    recovered.write(stem + "\n")
+                    recovered.flush()
+                if i % 50 == 0:
+                    print(f"  {i}/{len(dropped)}", flush=True)
+
+        dropped_file.write_text("".join(f"{stem}\n" for stem in still_dropped))
+        print(f"{dataset}: восстановлено {len(dropped) - len(still_dropped)}, "
+              f"осталось отброшенных {len(still_dropped)}", flush=True)
 
 
 def split():
@@ -424,6 +492,7 @@ def main():
     actions = {
         "extract_frames": extract_frames,
         "pseudo_label": lambda: pseudo_label(teachers[TEACHER]()),
+        "recover_dropped": recover_dropped,
         "split": split,
         "add_coco": add_coco,
         "write_yaml": write_yaml,

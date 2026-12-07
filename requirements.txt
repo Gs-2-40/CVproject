@@ -10,3 +10,4 @@ torchvision>=0.19
 ultralytics>=8.4
 openvino>=2025.0   # быстрый инференс YOLO на CPU (Intel/AMD)
 lap>=0.5           # нужен трекеру ultralytics
+transformers>=5.0  # ViTPose — учитель в training/pose (вариант Б)
