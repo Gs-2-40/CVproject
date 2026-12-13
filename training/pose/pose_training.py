@@ -22,6 +22,7 @@ import random
 import shutil
 import sys
 import urllib.request
+import xml.etree.ElementTree as ET
 import zipfile
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -40,6 +41,7 @@ FRAMES_DIR = POSE_DIR / "frames"          # кадры по датасетам
 LABELS_DIR = POSE_DIR / "labels"          # псевдометки: labels/<датасет>/<кадр>.txt
 LABELED_DIR = POSE_DIR / "labeled"        # готовая ручная разметка: labeled/<датасет>/{images,labels}
 COCO_DIR = POSE_DIR / "coco"              # архив разметки COCO-pose
+CAUCAFALL_ZIP = POSE_DIR / "download" / "caucafall.zip"   # исходный архив: в нём покадровая разметка fall/nofall
 DATASET_DIR = POSE_DIR / "dataset"        # images/{train,val,test,val_coco}, labels/{...}
 DATA_YAML = DATASET_DIR / "data.yaml"
 
@@ -56,6 +58,7 @@ COCO_IMAGES_URL = "http://images.cocodataset.org"       # + /train2017/<id>.jpg
 
 # --- Кадры ---
 FRAME_STEP = 5            # из видео брать каждый N-й кадр (соседние почти одинаковые)
+DENSE_FALL = (-0.5, 1.5)  # секунды вокруг начала падения: здесь брать каждый кадр (иначе ~4 кадра на падение)
 VIDEO_EXT = {".mp4", ".avi", ".mov", ".mkv"}
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".bmp"}
 
@@ -75,6 +78,7 @@ SEED = 0
 IMGSZ = 640
 EPOCHS = 50
 BATCH = 16
+DEGREES = 30              # случайный поворот кадра до ±30°: падающее тело наклонено под разными углами
 OPTIMIZER = "SGD"         # AdamW даже при lr0=3e-5 портил позы предобученной модели (проверка на 32 кадрах)
 LR0 = 0.001               # в 10 раз меньше штатного SGD: дообучаем, а не учим с нуля
 FREEZE = 10               # заморозить первые N слоёв backbone
@@ -82,8 +86,9 @@ DEVICE = 0 if torch.cuda.is_available() else "cpu"
 TRAIN_DEVICE = list(range(torch.cuda.device_count())) or "cpu"   # все видеокарты (на Kaggle T4 x2)
 
 # --- Проверка ---
-EVAL_VIDEOS = "data/raw/cam*.mp4"   # видео команды: в обучении не участвовали
+EVAL_VIDEOS = "data/raw/cam*.mp4"   # видео команды (рядом разметка CVAT <имя>.xml): в обучении не участвовали
 EVAL_STEP = 10                      # брать каждый N-й кадр видео
+FALL_SECONDS = 1.0                  # «процесс падения»: столько секунд от начала каждого отрезка fall, каждый кадр
 
 STAGES = ["extract_frames", "pseudo_label", "recover_dropped", "split", "add_coco", "write_yaml",
           "train", "evaluate", "export"]
@@ -191,31 +196,57 @@ def extract_frames():
             print(f"{dataset.name}: кадры уже есть — пропуск")
             continue
         out_dir.mkdir(parents=True)
+        starts = FALL_STARTS[dataset.name]() if dataset.name in FALL_STARTS else {}
 
         n_frames = 0
         for path in sorted(dataset.rglob("*")):
             if path.suffix.lower() in VIDEO_EXT:
-                n_frames += save_video_frames(path, out_dir)
+                n_frames += save_video_frames(path, out_dir, starts.get(path.stem))
             elif path.suffix.lower() in IMAGE_EXT:
                 cv2.imwrite(str(out_dir / f"{path.parent.name}__{path.stem}.jpg"), cv2.imread(str(path)))
                 n_frames += 1
         print(f"{dataset.name}: {n_frames} кадров")
 
 
-def save_video_frames(video, out_dir):
-    """Каждый FRAME_STEP-й кадр видео -> out_dir/<видео>__<номер кадра>.jpg. -> сколько сохранено."""
+def save_video_frames(video, out_dir, fall_start=None):
+    """Каждый FRAME_STEP-й кадр видео -> out_dir/<видео>__<номер кадра>.jpg. -> сколько сохранено.
+    fall_start — кадр начала падения: в окне DENSE_FALL вокруг него сохраняется каждый кадр."""
     cap = cv2.VideoCapture(str(video))
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    dense = range(0)
+    if fall_start is not None:
+        dense = range(fall_start + round(DENSE_FALL[0] * fps), fall_start + round(DENSE_FALL[1] * fps))
     saved = index = 0
     while True:
         ok, frame = cap.read()
         if not ok:
             break
-        if index % FRAME_STEP == 0:
+        if index % FRAME_STEP == 0 or index in dense:
             cv2.imwrite(str(out_dir / f"{video.stem}__{index:05d}.jpg"), frame)
             saved += 1
         index += 1
     cap.release()
     return saved
+
+
+def caucafall_fall_starts():
+    """Начало падения для видео CAUCAFall: первый кадр с меткой 1 (fall) в покадровой разметке архива
+    (в папке видео — по .txt на кадр, первая цифра 0 — nofall, 1 — fall). -> {имя видео: номер кадра}.
+    Картинок в архиве на 1 больше, чем кадров в видео, — для окна DENSE_FALL сдвиг на кадр не важен."""
+    starts = {}
+    with zipfile.ZipFile(CAUCAFALL_ZIP) as zf:
+        names = zf.namelist()
+        for avi in (name for name in names if name.endswith(".avi")):
+            folder = avi.rsplit("/", 1)[0] + "/"
+            labels = sorted(name for name in names if name.startswith(folder)
+                            and name.endswith(".txt") and not name.endswith("classes.txt"))
+            fall = [i for i, name in enumerate(labels) if zf.read(name).split()[:1] == [b"1"]]
+            if fall:
+                starts[Path(avi).stem] = fall[0]
+    return starts
+
+
+FALL_STARTS = {"caucafall": caucafall_fall_starts}   # датасеты, где известно начало падения
 
 
 def pseudo_label(teacher):
@@ -394,6 +425,7 @@ def train():
         optimizer=OPTIMIZER,  # при "auto" ultralytics игнорирует lr0
         lr0=LR0,
         freeze=FREEZE,
+        degrees=DEGREES,
         device=TRAIN_DEVICE,
         project=str(RUNS_DIR.resolve()),   # относительный путь ultralytics вкладывает в runs/<task>/
         name=RUN_NAME,
@@ -432,49 +464,82 @@ def part_yaml(part):
 
 
 def video_metrics(models):
-    """Каждый EVAL_STEP-й кадр EVAL_VIDEOS. Считаются только кадры, где учитель уверенно видит человека.
-    Для каждой модели: в скольких из них нашла человека и медианная ошибка точек относительно учителя
-    (в % диагонали рамки учителя; сравниваются суставы, надёжные у обоих)."""
+    """Видео EVAL_VIDEOS, две проверки:
+    - «видео»: каждый EVAL_STEP-й кадр, где учитель уверенно видит человека; для каждой модели —
+      в скольких из них нашла человека и медианная ошибка точек относительно учителя
+      (в % диагонали рамки учителя; сравниваются суставы, надёжные у обоих);
+    - «падение»: каждый кадр первых FALL_SECONDS секунд каждого отрезка fall из разметки CVAT.
+      Человек там точно есть, поэтому «найден» считается без учителя (сам учитель — отдельной строкой),
+      ошибка точек — по кадрам, где учитель уверен."""
     teacher = YoloTeacher()
-    found = {name: 0 for name in models}
-    errors = {name: [] for name in models}
-    n_frames = 0
+    rows = {"видео": {name: [0, []] for name in models}, "падение": {name: [0, []] for name in ["учитель", *models]}}
+    n_frames = {"видео": 0, "падение": 0}
 
     for video in sorted(Path().glob(EVAL_VIDEOS)):
         cap = cv2.VideoCapture(str(video))
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        fall = {f for start in fall_starts(video.with_suffix(".xml")) for f in range(start, start + round(FALL_SECONDS * fps))}
         index = -1
         while True:
             ok, frame = cap.read()
             if not ok:
                 break
             index += 1
-            if index % EVAL_STEP:
+            check = "падение" if index in fall else "видео" if index % EVAL_STEP == 0 else None
+            if check is None:
                 continue
 
             boxes, box_conf, keypoints = teacher.predict(frame)
-            if len(boxes) == 0 or box_conf.max() < TEACHER_CONF:
+            confident = len(boxes) > 0 and box_conf.max() >= TEACHER_CONF
+            if check == "видео" and not confident:
                 continue
-            ref_box, ref_kpts = boxes[box_conf.argmax()], keypoints[box_conf.argmax()]
-            ref_center = (ref_box[:2] + ref_box[2:]) / 2
-            diagonal = np.hypot(*(ref_box[2:] - ref_box[:2]))
-            n_frames += 1
+            n_frames[check] += 1
+            if check == "падение" and len(boxes):
+                rows[check]["учитель"][0] += 1
+            if not confident:
+                ref = None
+            else:
+                ref_box, ref_kpts = boxes[box_conf.argmax()], keypoints[box_conf.argmax()]
+                ref = (ref_box, ref_kpts, np.hypot(*(ref_box[2:] - ref_box[:2])))
 
             for name, model in models.items():
                 result = model.predict(frame, conf=DETECT_CONF, device=DEVICE, verbose=False)[0]
                 if len(result.boxes) == 0:
                     continue
-                found[name] += 1
-                student_boxes = result.boxes.xyxy.cpu().numpy()
-                centers = (student_boxes[:, :2] + student_boxes[:, 2:]) / 2
-                kpts = result.keypoints.data.cpu().numpy()[np.argmin(np.hypot(*(centers - ref_center).T))]
-                both = (ref_kpts[:, 2] > KPT_CONF) & (kpts[:, 2] > KPT_CONF)
-                if both.any():
-                    errors[name].append(np.hypot(*(kpts[both, :2] - ref_kpts[both, :2]).T).mean() / diagonal)
+                rows[check][name][0] += 1
+                if ref is not None:
+                    rows[check][name][1].append(keypoint_error(result, *ref))
         cap.release()
 
-    return [f"видео     {name:6} человек найден {found[name]}/{n_frames} | "
-            f"ошибка точек от учителя: медиана {np.median(errors[name]) * 100:.1f}% диагонали"
-            for name in models]
+    lines = []
+    for check, results in rows.items():
+        for name, (found, errors) in results.items():
+            errors = [e for e in errors if e is not None]
+            error = f"{np.median(errors) * 100:.1f}%" if errors else "—"
+            lines.append(f"{check:9} {name:7} человек найден {found}/{n_frames[check]} | "
+                         f"ошибка точек от учителя: медиана {error} диагонали")
+    return lines
+
+
+def keypoint_error(result, ref_box, ref_kpts, diagonal):
+    """Средняя ошибка точек человека из result, ближайшего по центру к ref_box, в долях diagonal.
+    None — нет суставов, надёжных и у модели, и у учителя."""
+    boxes = result.boxes.xyxy.cpu().numpy()
+    centers = (boxes[:, :2] + boxes[:, 2:]) / 2
+    ref_center = (ref_box[:2] + ref_box[2:]) / 2
+    kpts = result.keypoints.data.cpu().numpy()[np.argmin(np.hypot(*(centers - ref_center).T))]
+    both = (ref_kpts[:, 2] > KPT_CONF) & (kpts[:, 2] > KPT_CONF)
+    if not both.any():
+        return None
+    return np.hypot(*(kpts[both, :2] - ref_kpts[both, :2]).T).mean() / diagonal
+
+
+def fall_starts(xml):
+    """Кадры, с которых начинается каждый отрезок метки fall в разметке CVAT (CVAT for images 1.1)."""
+    root = ET.parse(xml).getroot()
+    fall = sorted(int(image.get("id")) for image in root.iter("image")
+                  if any(tag.get("label") == "fall" for tag in image.iter("tag")))
+    return [frame for i, frame in enumerate(fall) if i == 0 or fall[i - 1] != frame - 1]
 
 
 def export(weights):
