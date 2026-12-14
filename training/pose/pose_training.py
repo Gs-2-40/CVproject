@@ -18,6 +18,9 @@
     python -m training.pose.pose_training                    # все этапы
     python -m training.pose.pose_training train evaluate     # только указанные
 """
+import functools
+import json
+import os
 import random
 import shutil
 import sys
@@ -38,14 +41,15 @@ from ultralytics.utils import YAML
 POSE_DIR = Path("data/pose")              # всё, что создаёт этот скрипт (в .gitignore)
 RAW_DIR = POSE_DIR / "raw"                # скачанные датасеты: raw/<датасет>/... (видео и/или картинки)
 FRAMES_DIR = POSE_DIR / "frames"          # кадры по датасетам
-LABELS_DIR = POSE_DIR / "labels"          # псевдометки: labels/<датасет>/<кадр>.txt
+TEACHER = os.environ.get("TEACHER", "yolo")   # "yolo" или "vitpose"; запуск: TEACHER=vitpose python -m ...
+LABELS_DIR = POSE_DIR / ("labels" if TEACHER == "yolo" else f"labels_{TEACHER}")   # псевдометки: <датасет>/<кадр>.txt
+GT_BOXES_FILE = POSE_DIR / "gt_boxes.json"   # ручные рамки людей для всех кадров (этап collect_gt_boxes)
 LABELED_DIR = POSE_DIR / "labeled"        # готовая ручная разметка: labeled/<датасет>/{images,labels}
 COCO_DIR = POSE_DIR / "coco"              # архив разметки COCO-pose
 CAUCAFALL_ZIP = POSE_DIR / "download" / "caucafall.zip"   # исходный архив: в нём покадровая разметка fall/nofall
 DATASET_DIR = POSE_DIR / "dataset"        # images/{train,val,test,val_coco}, labels/{...}
 DATA_YAML = DATASET_DIR / "data.yaml"
 
-TEACHER = "yolo"                          # "yolo" или "vitpose"
 TEACHER_PATH = "models/yolo26l-pose.pt"   # у vitpose — детектор людей
 VITPOSE_PATH = "usyd-community/vitpose-plus-huge"
 STUDENT_PATH = "models/yolo11n-pose.pt"   # нет файла — ultralytics скачает
@@ -90,7 +94,7 @@ EVAL_VIDEOS = "data/raw/cam*.mp4"   # видео команды (рядом ра
 EVAL_STEP = 10                      # брать каждый N-й кадр видео
 FALL_SECONDS = 1.0                  # «процесс падения»: столько секунд от начала каждого отрезка fall, каждый кадр
 
-STAGES = ["extract_frames", "pseudo_label", "recover_dropped", "split", "add_coco", "write_yaml",
+STAGES = ["extract_frames", "collect_gt_boxes", "pseudo_label", "recover_dropped", "split", "add_coco", "write_yaml",
           "train", "evaluate", "export"]
 
 # COCO-17: какие суставы меняются местами при горизонтальном отражении
@@ -152,7 +156,19 @@ def efpds_boxes(stem):
                      for _, left, right, top, bottom in rows]).reshape(-1, 4)
 
 
-GT_BOXES = {"efpds": efpds_boxes}   # датасеты с ручными рамками людей
+def caucafall_boxes(stem):
+    """Ручные рамки CAUCAFall для кадра <видео>__<номер> -> (K, 4) xyxy в пикселях.
+    Картинка i в архиве = кадр i видео (проверено сравнением кадров); формат YOLO: «класс cx cy w h» в долях."""
+    video, index = stem.split("__")
+    zf, labels = caucafall_archive()
+    height, width = cv2.imread(str(FRAMES_DIR / "caucafall" / f"{stem}.jpg")).shape[:2]
+    rows = [[float(v) for v in line.split()[1:5]]
+            for line in zf.read(labels[video][int(index)]).decode().splitlines() if line.strip()]
+    return np.array([[(cx - w / 2) * width, (cy - h / 2) * height, (cx + w / 2) * width, (cy + h / 2) * height]
+                     for cx, cy, w, h in rows]).reshape(-1, 4)
+
+
+GT_BOXES = {"efpds": efpds_boxes, "caucafall": caucafall_boxes}   # датасеты с ручными рамками людей
 
 
 def label_image(teacher, image, boxes=None):
@@ -229,31 +245,51 @@ def save_video_frames(video, out_dir, fall_start=None):
     return saved
 
 
+@functools.lru_cache(maxsize=1)
+def caucafall_archive():
+    """Исходный архив CAUCAFall: (ZipFile, {имя видео: [.txt разметки по порядку кадров]}).
+    В папке каждого видео — по .txt на кадр: «класс cx cy w h», класс 0 — nofall, 1 — fall."""
+    zf = zipfile.ZipFile(CAUCAFALL_ZIP)
+    names = zf.namelist()
+    labels = {}
+    for avi in (name for name in names if name.endswith(".avi")):
+        folder = avi.rsplit("/", 1)[0] + "/"
+        labels[Path(avi).stem] = sorted(name for name in names if name.startswith(folder)
+                                        and name.endswith(".txt") and not name.endswith("classes.txt"))
+    return zf, labels
+
+
 def caucafall_fall_starts():
-    """Начало падения для видео CAUCAFall: первый кадр с меткой 1 (fall) в покадровой разметке архива
-    (в папке видео — по .txt на кадр, первая цифра 0 — nofall, 1 — fall). -> {имя видео: номер кадра}.
-    Картинок в архиве на 1 больше, чем кадров в видео, — для окна DENSE_FALL сдвиг на кадр не важен."""
+    """Начало падения для видео CAUCAFall: первый кадр с классом 1 (fall). -> {имя видео: номер кадра}."""
+    zf, labels = caucafall_archive()
     starts = {}
-    with zipfile.ZipFile(CAUCAFALL_ZIP) as zf:
-        names = zf.namelist()
-        for avi in (name for name in names if name.endswith(".avi")):
-            folder = avi.rsplit("/", 1)[0] + "/"
-            labels = sorted(name for name in names if name.startswith(folder)
-                            and name.endswith(".txt") and not name.endswith("classes.txt"))
-            fall = [i for i, name in enumerate(labels) if zf.read(name).split()[:1] == [b"1"]]
-            if fall:
-                starts[Path(avi).stem] = fall[0]
+    for video, txts in labels.items():
+        fall = [i for i, name in enumerate(txts) if zf.read(name).split()[:1] == [b"1"]]
+        if fall:
+            starts[video] = fall[0]
     return starts
 
 
 FALL_STARTS = {"caucafall": caucafall_fall_starts}   # датасеты, где известно начало падения
 
 
+def collect_gt_boxes():
+    """Ручные рамки людей для всех кадров датасетов GT_BOXES -> GT_BOXES_FILE:
+    {датасет: {кадр: [[x1, y1, x2, y2], ...]}}. Нужен ViTPose там, где нет исходных архивов (Kaggle)."""
+    boxes = {dataset: {frame.stem: get_boxes(frame.stem).tolist()
+                       for frame in sorted((FRAMES_DIR / dataset).glob("*.jpg"))}
+             for dataset, get_boxes in GT_BOXES.items()}
+    GT_BOXES_FILE.write_text(json.dumps(boxes))
+    print({dataset: len(frames) for dataset, frames in boxes.items()})
+
+
 def pseudo_label(teacher):
     """FRAMES_DIR/<датасет>/<кадр>.jpg -> LABELS_DIR/<датасет>/<кадр>.txt.
     Отброшенные кадры перечислены в LABELS_DIR/<датасет>/dropped.list.
     Обработанные кадры пропускаются: прерванный запуск можно продолжить.
-    Поменяли пороги — удалите LABELS_DIR и запустите заново."""
+    Поменяли пороги — удалите LABELS_DIR и запустите заново.
+    Учитель ViTPose берёт рамки людей из GT_BOXES_FILE, если для датасета они есть."""
+    gt = json.loads(GT_BOXES_FILE.read_text()) if TEACHER == "vitpose" else {}
     for frames_dir in sorted(p for p in FRAMES_DIR.iterdir() if p.is_dir()):
         out_dir = LABELS_DIR / frames_dir.name
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -266,7 +302,9 @@ def pseudo_label(teacher):
 
         with open(dropped_file, "a") as dropped_out:
             for i, frame in enumerate(frames, 1):
-                lines = label_image(teacher, cv2.imread(str(frame)))
+                boxes = gt.get(frames_dir.name, {}).get(frame.stem)
+                boxes = None if boxes is None else np.array(boxes).reshape(-1, 4)
+                lines = label_image(teacher, cv2.imread(str(frame)), boxes)
                 if lines is None:
                     dropped_out.write(frame.stem + "\n")
                 else:
@@ -556,6 +594,7 @@ def main():
     teachers = {"yolo": YoloTeacher, "vitpose": VitPoseTeacher}
     actions = {
         "extract_frames": extract_frames,
+        "collect_gt_boxes": collect_gt_boxes,
         "pseudo_label": lambda: pseudo_label(teachers[TEACHER]()),
         "recover_dropped": recover_dropped,
         "split": split,
